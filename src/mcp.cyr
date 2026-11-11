@@ -151,13 +151,21 @@ fn szal_args_error(args) {
 
 # --- szal_validate_path: the filesystem security boundary ---
 
-# Current working directory as a cstr (kernel NUL-terminates), or 0 on failure. Linux SYS_getcwd=79.
+# Current working directory as a cstr (kernel NUL-terminates), or 0 on failure. Linux getcwd
+# (SYS_GETCWD: 79 on x86_64). agnos: always 0 — the cyrius 6.7.18 agnos peer has no getcwd (agnos
+# 1.57.18 added getcwd#113), so szal_validate_path refuses every path there, fail-closed, rather than
+# confine to a guessed root. (Through 2.3.2 this was a raw syscall(79), blk_info#79 on agnos.)
 fn _mcp_getcwd() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var buf = alloc(4096);
     if (buf == 0) { return 0; }
-    var n = syscall(79, buf, 4096);
+    var n = syscall(SYS_GETCWD, buf, 4096);
     if (n <= 0) { return 0; }
     return buf;
+    #endif
 }
 
 # Lexically normalize an absolute path Str: split on '/', drop ""/"." components, pop on ".."

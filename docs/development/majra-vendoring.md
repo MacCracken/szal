@@ -1,5 +1,9 @@
-# Vendored libraries — majra 2.13.0, bote-core 3.8.9, ai-hwaccel 2.5.6 at `src/vendor/`
+# Vendored libraries — majra 2.13.0, bote-core 3.8.15, ai-hwaccel 2.5.6 at `src/vendor/`
 
+> **Status at szal 2.3.3 (2026-11-11):** bote-core alone moved, 3.8.9 → 3.8.15 (latest; still cyrius
+> 6.7.18). majra 2.13.0, ai-hwaccel 2.5.6 and cyrius 6.7.18 were already the latest releases. All
+> three files are the ones hoosh 2.12.0 (its latest release) vendors. §15.
+>
 > **Status at szal 2.3.2 (2026-11-04):** bote-core alone moved, 3.8.4 → 3.8.9 (latest; still cyrius
 > 6.7.18) — the release line that fixed the duplicate-key issue szal wrote into bote's repo. §14.
 >
@@ -46,7 +50,7 @@ metrics vtable (row 10 — shipped now via the shim). All but metrics need the *
 | file | release | lines | sync |
 |---|---|---|---|
 | `src/vendor/majra.cyr` | majra **2.13.0** `dist/majra.cyr` (the base bundle) | 6,514 | `scripts/sync-majra.sh` |
-| `src/vendor/bote-core.cyr` | bote **3.8.9** `dist/bote-core.cyr` (`[lib.core]`) | 10,922 | `scripts/sync-bote.sh` |
+| `src/vendor/bote-core.cyr` | bote **3.8.15** `dist/bote-core.cyr` (`[lib.core]`) | 17,340 | `scripts/sync-bote.sh` |
 | `src/vendor/ai-hwaccel.cyr` | ai-hwaccel **2.5.6** `dist/ai-hwaccel.cyr` | 10,843 | `scripts/sync-ai-hwaccel.sh` |
 
 - **Which release:** the last one whose `cyrius.cyml` pins szal's cyrius — or, where a library has
@@ -374,3 +378,25 @@ maintenance bump, and it belongs in its own change with its own tests.
       (latest; vendors bote-core 3.8.3). Bundle order-independent under four listing orders.
 - [x] Main build 21 warnings (same set); 47/47 test files, 1,566 assertions; 5/5 fuzz; 15 benchmarks;
       lint; fmt; doc; `rust-old/` untouched.
+
+## 15. 2.3.3 re-sync — bote-core 3.8.15 (2026-11-11)
+
+- [x] **Pin:** bote-core 3.8.9 → **3.8.15**, the latest tag locally and on GitHub (`api.github.com/repos/
+      MacCracken/<lib>/tags`), pinning cyrius 6.7.18 like szal. majra 2.13.0, ai-hwaccel 2.5.6 and cyrius
+      6.7.18 are each still the latest release, so they did not move. hoosh 2.12.0 (latest) vendors the
+      same bote-core and majra and locks the same ai-hwaccel (`cmp` clean, all three).
+- [x] **Size:** bote-core 10,922 → 17,340 lines (735 → 988 fns). 3.8.10 – 3.8.15 grow inputSchema /
+      outputSchema judging: `$ref`, `pattern` / `multipleOf`, `patternProperties`, `format`,
+      `$dynamicRef` / `$recursiveRef`, and the unevaluated keywords. They also refuse at registration
+      schemas the official client cannot compile. szal's 54 property schemas are plain, and every tool
+      still registers.
+- [x] **API:** no bote fn szal calls changed signature or vanished: 20 called from `src/` + `tests/` (13
+      from `src/`), compared over the old and new dists. Requires block still `hashmap` + `sys`;
+      minimum cyrius still 6.7.13; consumers still declare `sakshi`.
+- [x] **Scan:** one intersection (`REQ_NONE`); consumer-check clean, generic and against hoosh 2.12.0
+      (the release tag, its `lib/` filled from files matching its `cyrius.lock` hashes):
+      `tools/list` = 55, the bundle adds no duplicate warning.
+- [x] Main build 21 warnings (same set); 47/47 test files, 1,566 assertions; 5/5 fuzz (356,290
+      properties); 15 benchmarks; lint; fmt; doc; `rust-old/` untouched. The same release adds the
+      agnos build of the bundle (CHANGELOG 2.3.3, parity-notes §26), which needs nothing new from the
+      three libraries.

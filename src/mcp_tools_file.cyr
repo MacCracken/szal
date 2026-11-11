@@ -34,11 +34,13 @@ fn _file_parse_args(args) {
 
 # newfstatat(AT_FDCWD, path_cstr, statbuf, flags). Returns a 144-byte statbuf or 0 on error.
 # nofollow=1 -> AT_SYMLINK_NOFOLLOW (lstat semantics); 0 -> follow symlinks (stat semantics).
+# Through sys_fstatat (newfstatat#262 on Linux x86_64): on agnos it is a -ENOSYS stub, so this is 0
+# there — never reached, since szal_validate_path refuses every path on agnos first.
 fn _fs_stat(path_c, nofollow) {
     var sb = alloc(STAT_BUF_SIZE);
     var flags = 0;
     if (nofollow == 1) { flags = 256; }
-    var rc = syscall(262, (0 - 100), path_c, sb, flags);
+    var rc = sys_fstatat(AT_FDCWD, path_c, sb, flags);
     if (rc < 0) { return 0; }
     return sb;
 }

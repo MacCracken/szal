@@ -34,9 +34,12 @@ jobs:
           for f in \
             tests/szal.tcyr \
             tests/szal_consumer_bundle.tcyr \
+            tests/agnos/szal_agnos.cyr \
+            tests/agnos/szal_agnos_child.cyr \
             dist/szal-mcp.cyr \
             dist/szal-mcp.deps \
             scripts/consumer-check.sh \
+            scripts/agnos-smoke.sh \
             benches/bench_all.bcyr \
             fuzz/fuzz_util.cyr \
             fuzz/condition_expr.fcyr \
@@ -118,6 +121,18 @@ jobs:
             exit 1
           fi
           ./scripts/consumer-check.sh
+
+      - name: Consumer bundle builds for agnos
+        # hoosh serves on agnos, so dist/szal-mcp.cyr must compile there too. Through 2.3.2 it did not
+        # (szal_exec's Linux fork / dup2 / execve child setup — issues/archive/2026-11-11-szal-mcp-does-
+        # not-build-for-agnos.md). An agnos binary cannot run on this runner, so this only compiles: the
+        # consumer suite as an agnos program, and the two programs scripts/agnos-smoke.sh boots on a
+        # real agnos kernel under QEMU (a local gate: it needs an agnos checkout, gnoboot and OVMF), so
+        # they cannot rot unseen.
+        run: |
+          cyrius build --strict --no-deps --agnos tests/szal_consumer_bundle.tcyr build/consumer_bundle_agnos
+          cyrius build --strict --no-deps --agnos tests/agnos/szal_agnos.cyr build/szal_agnos
+          cyrius build --strict --no-deps --agnos tests/agnos/szal_agnos_child.cyr build/szal_agnos_child
 
       - name: Lint
         # Hard gate: any cyrlint `warn` line fails CI. Only szal-authored src/*.cyr

@@ -15,6 +15,13 @@
 > **At szal 2.3.0 (2026-11-03, pin `cyrius = "6.7.9"`):** unchanged — the Linux suites still pass;
 > macOS / Windows still not run.
 > **At szal 2.3.1 (2026-11-03, pin `cyrius = "6.7.18"`):** unchanged.
+> **At szal 2.3.3 (2026-11-11, pin `cyrius = "6.7.18"`, majra 2.13.0):** the Linux suites still pass. Re-checked
+> whether the Windows run can be made here (wine is installed): it cannot yet. `tests/szal_stream.tcyr`,
+> `szal_engine_parallel.tcyr` and `szal_engine_parallel_stress.tcyr` do not compile for `--win`. The vendored majra's
+> `cpq_*` calls `syscall(SYS_FUTEX, …)` guarded only for agnos (`src/vendor/majra.cyr:2590`, `:2633`), and the
+> Windows peer has neither `SYS_FUTEX` nor `FUTEX_WAKE` (`undefined variable`). So the Windows half waits on a majra
+> release that builds for Windows, not on szal; szal will not edit the vendored copy. There is no macOS host here
+> for the arm64 half. Closing condition unchanged.
 
 ~~⛔ Nothing to do until cyrius 6.6.16 is tagged and out and szal's pin moves to it.~~ (done at 2.2.1)
 

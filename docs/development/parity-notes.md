@@ -274,7 +274,8 @@ second-precision UTC (`"…Z"`) rather than Rust's sub-second `to_rfc3339()` (ti
 **Divergences:**
 1. **os/arch are literals** matching what the Rust consts resolve to on szal's 2.0.0 target
    (linux/x86_64). A cross-target build would report the wrong values — there is no stdlib
-   uname/arch helper to derive them at runtime yet.
+   uname/arch helper to derive them at runtime yet. Exception from 2.3.3: an `--agnos` build reports
+   `"os": "agnos"` (a compile-time `#ifdef`, as Rust's consts are compile-time) — §26.
 2. **timestamp is second-precision UTC** — the standing `chrono.iso8601` limitation (it cannot
    render or round-trip sub-second / offset RFC3339). `unix_secs`/`unix_ms` are exact.
 
@@ -515,6 +516,52 @@ JSON parser of szal's own. Decision and alternatives:
 in bote's repo (`bote/docs/development/issues/archive/2026-11-03-request-duplicate-keys-read-first-wins.md`);
 szal's tracking note:
 [`issues/archive/2026-11-03-bote-request-reader-first-wins-duplicate-keys.md`](issues/archive/2026-11-03-bote-request-reader-first-wins-duplicate-keys.md).
+
+## 26. The agnos target: the MCP bundle built with `--agnos` (szal 2.3.3)
+
+**What:** Rust's szal has no agnos target; the oracle says nothing about one. From 2.3.3
+`dist/szal-mcp.cyr` compiles for agnos (`CYRIUS_TARGET_AGNOS`), because hoosh serves its tools there.
+Through 2.3.2 it did not: `szal_exec`'s child setup is Linux's (`dup2`, `execve`, a 3-argument
+`waitpid`). The rule for the agnos code is Rust's behaviour where agnos can give it. Where it cannot,
+the tool fails closed with a stated reason. A Linux syscall number never reaches the agnos kernel.
+Linux x86_64 behaviour is unchanged. Each raw number the bundle used now goes through the stdlib's
+name for it, and on x86_64 that name has the same number: `sys_getpid` 39, `SYS_GETCWD` 79,
+`sys_access` 21, `sys_chdir` 80, `sys_fstatat` 262.
+
+**On agnos:**
+1. **`szal_exec`** starts the program from disk through `spawn_path#43` (`SPAWN_F_ARGV` +
+   `SPAWN_F_CLEANFD`), its fd 1 and 2 on two pipes (`exec_redirect#62`), both read without blocking,
+   in turn, to EOF, then reaped (`WAIT_BLOCK`). Same result shape as Linux.
+   - argv[0] is the full path, which the kernel opens; Linux passes the bare name.
+   - PATH is searched with a stat in place of `access(X_OK)`, since agnos's `sys_access` answers -1
+     for every path and agnos has no permission bits.
+   - An unset PATH reads as `/bin`. agnos's default environment holds only HOME and PWD, and agnsh runs
+     a bare name as `/bin/<name>`. On Linux an unset PATH finds nothing.
+   - The child's environment is `PATH=<$PATH>` alone, as on Linux. When PATH is unset it is the
+     kernel's default one, since agnos cannot say "no environment".
+   - A death by signal (or no status to reap) is `exit_code: -1, success: false`, which is Rust's
+     answer. The Linux path's §24.3 edge (0) does not apply.
+   - The kernel's limits refuse a spawn and never truncate: 16 argv entries, 1,024 bytes of argv, and
+     1,024 bytes of environment. szal reports the refusal as `command failed: <cmd> could not be
+     started: <reason>`.
+   - A `cwd` is refused. The cyrius 6.7.18 agnos peer has no chdir, so the program is never run
+     elsewhere.
+2. **`szal_which`** looks the name up as `szal_exec` would, because agnos ships no `which`. A path
+   form is never found, so it cannot probe for files outside PATH.
+3. **`szal_system_info`** reports `"os": "agnos"`, compile-time like Rust's `consts::OS`, and
+   `cpus: 0`, Rust's own "unknown". sched_getaffinity is Linux's #204, which is no agnos call.
+4. **Every tool that takes a path is refused** (PermissionDenied / IoError): the file tools,
+   `szal_sha256` and word count given a file, `szal_cwd`, `szal_exec` with a `cwd`, and the git tools
+   with a `path`. `szal_validate_path` confines a path to the working directory, and the cyrius 6.7.18
+   agnos peer has no getcwd (agnos 1.57.18 added `getcwd#113`; the stdlib does not wrap it yet).
+   szal will not guess a root to confine to: `/` would confine nothing. Through 2.3.2 this was a raw
+   `syscall(79)`, `blk_info#79` on agnos.
+
+**Why accepted:** a new target, not a departure from Rust on one Rust had. Every agnos answer is
+either Rust's or a refusal. Each remaining gap (path tools, `cwd`) closes when the cyrius agnos peer
+gains getcwd / chdir wrappers: use them then and drop the refusals. Verified on agnos 1.57.19 under
+QEMU by `scripts/agnos-smoke.sh` (`tests/agnos/szal_agnos.cyr`). CI compiles the bundle for agnos.
+The issue: [`issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md`](issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md).
 
 ---
 

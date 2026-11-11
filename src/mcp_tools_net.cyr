@@ -196,7 +196,7 @@ fn _http_handler(args, claims) {
     vec_push(argv, str_cstr(url));
 
     var res = _proc_run(argv, 0);
-    if (load64(res + 24) == 0) {
+    if (load64(res + 24) != 1) {
         var ef = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_from("failed to execute curl"));
         return str_data(ef);
     }
@@ -287,7 +287,7 @@ fn _dns_handler(args, claims) {
     vec_push(argv, "ahosts");
     vec_push(argv, str_cstr(hostname));
     var res = _proc_run(argv, 0);
-    if (load64(res + 24) == 0 || load64(res) != 0 || str_len(load64(res + 8)) == 0) {
+    if (load64(res + 24) != 1 || load64(res) != 0 || str_len(load64(res + 8)) == 0) {
         var eb = str_builder_new();
         str_builder_add_cstr(eb, "DNS lookup failed for ");
         str_builder_add(eb, hostname);

@@ -6,8 +6,10 @@
 #
 # PARITY NOTES:
 # - os/arch: Rust uses `std::env::consts::{OS,ARCH}` (compile-time for the build target). The port
-#   hardcodes "linux"/"x86_64" — exactly what those consts resolve to on szal's 2.0.0 target. A
-#   cross-target build would need a uname-based lookup (no stdlib helper today). Recorded §14.
+#   hardcodes "linux"/"x86_64" — exactly what those consts resolve to on szal's 2.0.0 target — and,
+#   from 2.3.3, "agnos" for an `--agnos` build (compile-time too: `CYRIUS_TARGET_AGNOS`). Recorded §14.
+# - cpus on agnos is 0 (Rust's own "unknown"): sched_getaffinity is Linux's #204, which is no agnos
+#   call, and the agnos peer has no CPU count. (Through 2.3.2 the raw #204 reached agnos too.)
 # - timestamp iso8601 is SECOND-precision UTC ("…Z"), not Rust's sub-second RFC3339-with-offset —
 #   the existing chrono limitation (parity-notes; iso8601 can't round-trip subseconds).
 #
@@ -24,8 +26,13 @@ fn _sys_parse_args(args) {
     return bayan_json_v_parse(s);
 }
 
-# Count online CPUs via sched_getaffinity(0, 128, &mask) (syscall 204) + popcount. 0 on failure.
+# Count online CPUs via sched_getaffinity(0, 128, &mask) (syscall 204) + popcount. 0 on failure, and
+# always 0 on agnos (see the module header).
 fn _sys_cpu_count() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var mask = alloc(128);
     var n = syscall(204, 0, 128, mask);
     if (n <= 0) { return 0; }
@@ -40,6 +47,7 @@ fn _sys_cpu_count() {
         i = i + 1;
     }
     return count;
+    #endif
 }
 
 # /etc/hostname contents with trailing whitespace trimmed; "unknown" if unreadable (system_tools.rs 26-30).
@@ -83,11 +91,21 @@ fn _sys_uptime_json() {
     return v;
 }
 
+# The build target's OS name, as Rust's std::env::consts::OS spells it: "agnos" or "linux" (a cstr).
+fn _sys_os_name() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return "agnos";
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return "linux";
+    #endif
+}
+
 # szal_system_info: hostname, os, arch, cpus, uptime_secs. Mirrors SystemInfo::call (system_tools.rs 26-51).
 fn _system_info_handler(args, claims) {
     var o = bayan_json_v_obj_new();
     bayan_json_v_obj_set(o, str_from("hostname"), bayan_json_v_str_new(_sys_hostname()));
-    bayan_json_v_obj_set(o, str_from("os"), bayan_json_v_str_new(str_from("linux")));
+    bayan_json_v_obj_set(o, str_from("os"), bayan_json_v_str_new(str_from(_sys_os_name())));
     bayan_json_v_obj_set(o, str_from("arch"), bayan_json_v_str_new(str_from("x86_64")));
     bayan_json_v_obj_set(o, str_from("cpus"), bayan_json_v_int_new(_sys_cpu_count()));
     bayan_json_v_obj_set(o, str_from("uptime_secs"), _sys_uptime_json());

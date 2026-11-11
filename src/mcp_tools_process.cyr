@@ -6,8 +6,21 @@
 # the exact Rust guard. `cwd` (if given) is routed through validate_path. Do NOT introduce a shell or
 # accept path-form command names.
 #
-# Process model: PATH is resolved manually (getenv("PATH") + access(X_OK)); the child runs with a
-# minimal envp ["PATH=…"]; stdout + stderr are captured via pipes; the exit code comes from waitpid.
+# Process model (Linux): PATH is resolved manually (getenv("PATH") + access(X_OK)); the child runs
+# with a minimal envp ["PATH=…"]; stdout + stderr are captured via pipes; the exit code comes from
+# waitpid.
+#
+# Process model (agnos, `CYRIUS_TARGET_AGNOS`; 2.3.3): agnos has no execve, dup2 or access, and a
+# one-argument waitpid. PATH is resolved the same way, with a stat in place of access(X_OK) and
+# "/bin" when the environment sets no PATH (agnos's default environment holds only HOME and PWD).
+# The child is started from disk with a real argv (spawn_path#43, SPAWN_F_ARGV + SPAWN_F_CLEANFD),
+# argv[0] being the full path the kernel opens; its fd 1 and 2 go to two pipes (exec_redirect#62);
+# both pipes are read without blocking, in turn, until each reaches EOF, and only then is the child
+# reaped (WAIT_BLOCK) — reading one pipe to EOF first would deadlock on a child that fills the other
+# (an agnos pipe holds 4080 B). A working directory cannot be set there: the cyrius 6.7.18 agnos
+# peer has no chdir, so a run asked for one is refused, never run elsewhere. The redirect arms are
+# per-process state, which is safe because agnos threads run serially (THREADS_CONCURRENT = 0).
+# parity-notes §26.
 #
 # PARITY NOTES:
 # - timeout_ms is accepted but NOT enforced — the command runs to completion (no SIGALRM/poll timer
@@ -15,7 +28,8 @@
 # - stdout/stderr are read after the child exits via fixed 64 KiB pipe buffers; a command emitting
 #   >64 KiB before exit could block (no select/poll loop). Fine for the tested commands. (§22)
 #
-# Usage: include AFTER src/mcp.cyr + lib/io.cyr (getenv) + lib/syscalls.cyr (sys_fork/pipe/execve/…).
+# Usage: include AFTER src/mcp.cyr + lib/io.cyr (getenv) + lib/syscalls.cyr (sys_fork/pipe/execve/…
+# on Linux; sys_spawn_argv / sys_exec_redirect / sys_waitpid_block / sys_read_nb on agnos).
 
 enum ProcessTools {
     DEFAULT_EXEC_TIMEOUT_MS = 30000;
@@ -43,6 +57,22 @@ fn _proc_cmd_has_path(cmd) {
     return 0;
 }
 
+# 1 if the NUL-terminated `path_c` names a program this target can start, else 0. Linux:
+# access(X_OK). agnos has no access(2) (its sys_access answers -1 for every path) and no permission
+# bits: a regular file the kernel can stat is what spawn_path#43 will try to load.
+fn _proc_runnable(path_c) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var sb[64];
+    if (sys_stat(path_c, strlen(path_c), &sb) != 0) { return 0; }
+    if ((load64(&sb + STAT_MODE) & 0xF000) != 0x8000) { return 0; }
+    return 1;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (sys_access(path_c, 1) == 0) { return 1; }
+    return 0;
+    #endif
+}
+
 # Try "<dir>/<cmd>"; return a NUL-terminated full-path cstr if it is executable (access X_OK), else 0.
 fn _proc_try(dir_ptr, dir_len, cmd) {
     var clen = strlen(cmd);
@@ -51,13 +81,24 @@ fn _proc_try(dir_ptr, dir_len, cmd) {
     store8(buf + dir_len, 47);
     memcpy(buf + dir_len + 1, cmd, clen);
     store8(buf + dir_len + 1 + clen, 0);
-    if (syscall(21, buf, 1) == 0) { return buf; }
+    if (_proc_runnable(buf) == 1) { return buf; }
     return 0;
+}
+
+# The program search path: $PATH, or 0 when it is unset. On agnos an unset PATH reads as "/bin":
+# its default environment holds only HOME and PWD, and its shell (agnsh) runs a bare name as
+# /bin/<name>.
+fn _proc_search_path() {
+    var pe = getenv("PATH");
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (pe == 0) { pe = "/bin"; }
+    #endif
+    return pe;
 }
 
 # Resolve `cmd` (cstr) against $PATH; return the full executable cstr or 0 (not found).
 fn _proc_path_lookup(cmd) {
-    var pe = getenv("PATH");
+    var pe = _proc_search_path();
     if (pe == 0) { return 0; }
     var i = 0;
     var start = 0;
@@ -115,18 +156,40 @@ fn _proc_envp() {
 }
 
 # Run `argv` (a vec of cstr ptrs) with optional `cwd_c` (cstr or 0); capture stdout/stderr/exit code.
-# Returns a 32-byte result { exit_code@0, stdout Str@8, stderr Str@16, ran@24 (0 = not found/fork fail) }.
+# Returns a 40-byte result { exit_code@0, stdout Str@8, stderr Str@16, ran@24, why@32 }. ran: 0 = not
+# found (or fork failed), 1 = it ran, 2 = found but not started, with the reason as a cstr at why@32
+# (agnos only: a spawn the kernel refused, or a working directory asked for). Treat any ran != 1 as
+# "nothing ran" — exit_code is 0 then.
 fn _proc_run(argv, cwd_c) {
-    var res = alloc(32);
+    var res = alloc(40);
     store64(res, 0);
     store64(res + 8, 0);
     store64(res + 16, 0);
     store64(res + 24, 0);
+    store64(res + 32, 0);
 
     var cmd = vec_get(argv, 0);
     var full = _proc_path_lookup(cmd);
     if (full == 0) { return res; }
 
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (cwd_c != 0) {
+        store64(res + 24, 2);
+        store64(res + 32, "a working directory cannot be set on agnos (no chdir in the cyrius 6.7.18 agnos peer)");
+        return res;
+    }
+    _proc_run_agnos(full, argv, res);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    _proc_run_posix(full, argv, cwd_c, res);
+    #endif
+    return res;
+}
+
+#ifndef CYRIUS_TARGET_AGNOS
+# Linux: fork, point the child's fd 1/2 at two pipes, chdir to `cwd_c` (cstr or 0), execve `full`
+# with `argv`; read stdout then stderr to EOF, reap, and fill `res` (see _proc_run).
+fn _proc_run_posix(full, argv, cwd_c, res) {
     var argc = vec_len(argv);
     var av = alloc((argc + 1) * 8);
     var i = 0;
@@ -155,7 +218,7 @@ fn _proc_run(argv, cwd_c) {
         sys_dup2(e_w, 2);
         sys_close(o_w);
         sys_close(e_w);
-        if (cwd_c != 0) { syscall(80, cwd_c); }
+        if (cwd_c != 0) { sys_chdir(cwd_c); }
         sys_execve(full, av, envp);
         sys_exit(127);
     }
@@ -180,6 +243,170 @@ fn _proc_run(argv, cwd_c) {
     store64(res + 24, 1);
     return res;
 }
+#endif
+
+#ifdef CYRIUS_TARGET_AGNOS
+# Why agnos refused a spawn, from spawn_path#43's -SPAWN_E_* code (a cstr).
+fn _proc_spawn_why(code) {
+    if (code == 0 - SPAWN_E_NOPROC) { return "agnos spawn refused: the process table is full"; }
+    if (code == 0 - SPAWN_E_NOMEM) { return "agnos spawn refused: out of memory"; }
+    if (code == 0 - SPAWN_E_NOENT) { return "agnos spawn refused: not a regular file it can read"; }
+    if (code == 0 - SPAWN_E_NOEXEC) { return "agnos spawn refused: not an ELF64 this kernel loads"; }
+    if (code == 0 - SPAWN_E_ARGS) {
+        return "agnos spawn refused: more than 16 arguments, or more than 1024 bytes of arguments or of PATH";
+    }
+    if (code == 0 - SPAWN_E_LIMIT) { return "agnos spawn refused: the program exceeds the spawn memory cap"; }
+    return "agnos spawn refused (a kernel older than agnos 1.57.6, or another reason)";
+}
+
+# One non-blocking read of pipe `fd` into `buf` past its first `have` bytes (PROC_BUF_SIZE cap).
+# Returns the bytes read (> 0), 0 when nothing is there yet (the writer is still open), or -1 when
+# this stream is done: EOF, an error, or a full buffer.
+fn _proc_pull(fd, buf, have) {
+    if (have >= PROC_BUF_SIZE) { return 0 - 1; }
+    var n = sys_read_nb(fd, buf + have, PROC_BUF_SIZE - have);
+    if (n > 0) { return n; }
+    if (n == 0 - 2) { return 0; }
+    return 0 - 1;
+}
+
+# Block until child `pid` exits and reap it: its wait status (>= 0), or -1. WAIT_BLOCK first; its -1
+# (a kernel older than 1.57.7) or -2 (this caller cannot block now) falls back to polling waitpid#4,
+# which answers -2 while the child lives. (lib/process_agnos.cyr's _agp_wait, which szal cannot
+# reach: a consumer need not include lib/process.cyr.)
+fn _proc_wait(pid) {
+    var st = sys_waitpid_block(pid);
+    if (st >= 0) { return st; }
+    var polling = 1;
+    while (polling == 1) {
+        st = sys_waitpid(pid);
+        if (st != 0 - 2) { polling = 0; } else { sys_sleep_ms(1); }
+    }
+    return st;
+}
+
+# agnos: start `full` with `argv` (argv[0] replaced by `full`) and fill `res` (see _proc_run). The
+# child gets the same environment as on Linux — "PATH=<$PATH>" alone, or agnos's default one when
+# PATH is unset — and a clean fd table holding only fd 0, and fd 1 and 2 redirected to our pipes.
+# The exit code is the child's for an exit, and -1 for a death by signal or when it could not be
+# reaped (Rust's `status.code()` is None there; the Linux path's §24.3 edge does not apply).
+fn _proc_run_agnos(full, argv, res) {
+    var argc = vec_len(argv);
+    var blen = strlen(full) + 1;
+    var i = 1;
+    while (i < argc) {
+        blen = blen + strlen(vec_get(argv, i)) + 1;
+        i = i + 1;
+    }
+    var blob = alloc(blen);
+    var off = strlen(full) + 1;
+    memcpy(blob, full, off);
+    i = 1;
+    while (i < argc) {
+        var a = vec_get(argv, i);
+        var alen = strlen(a) + 1;
+        memcpy(blob + off, a, alen);
+        off = off + alen;
+        i = i + 1;
+    }
+
+    var env = 0;
+    var elen = 0;
+    var pe = getenv("PATH");
+    if (pe != 0) {
+        var pl = strlen(pe);
+        elen = 5 + pl + 1;
+        env = alloc(elen);
+        memcpy(env, "PATH=", 5);
+        memcpy(env + 5, pe, pl + 1);
+    }
+
+    var po[16];
+    var pe2[16];
+    if (sys_pipe(&po) < 0) {
+        store64(res + 24, 2);
+        store64(res + 32, "could not create a pipe");
+        return res;
+    }
+    var o_r = load64(&po);
+    var o_w = load64(&po + 8);
+    if (sys_pipe(&pe2) < 0) {
+        sys_close(o_r);
+        sys_close(o_w);
+        store64(res + 24, 2);
+        store64(res + 32, "could not create a pipe");
+        return res;
+    }
+    var e_r = load64(&pe2);
+    var e_w = load64(&pe2 + 8);
+
+    var armed = sys_exec_redirect(1, o_w);
+    if (armed == 0) { armed = sys_exec_redirect_add(2, e_w); }
+    var pid = 0 - 1;
+    if (armed == 0) {
+        pid = sys_spawn_argv(blob, blen, env, elen, SPAWN_F_CLEANFD);   # every #43 return disarms
+    } else {
+        sys_exec_redirect_clear();
+    }
+    sys_close(o_w);
+    sys_close(e_w);
+    if (pid < 0) {
+        sys_close(o_r);
+        sys_close(e_r);
+        store64(res + 24, 2);
+        if (armed == 0) {
+            store64(res + 32, _proc_spawn_why(pid));
+        } else {
+            store64(res + 32, "could not redirect the child's output (a pipe fd past 31)");
+        }
+        return res;
+    }
+
+    var obuf = alloc(PROC_BUF_SIZE);
+    var ebuf = alloc(PROC_BUF_SIZE);
+    var on = 0;
+    var en = 0;
+    var o_live = 1;
+    var e_live = 1;
+    while (o_live + e_live > 0) {
+        var moved = 0;
+        if (o_live == 1) {
+            var g = _proc_pull(o_r, obuf, on);
+            if (g < 0) {
+                o_live = 0;
+                sys_close(o_r);
+            } else {
+                on = on + g;
+                if (g > 0) { moved = 1; }
+            }
+        }
+        if (e_live == 1) {
+            var h = _proc_pull(e_r, ebuf, en);
+            if (h < 0) {
+                e_live = 0;
+                sys_close(e_r);
+            } else {
+                en = en + h;
+                if (h > 0) { moved = 1; }
+            }
+        }
+        if (moved == 0) {
+            if (o_live + e_live > 0) { sys_sleep_ms(1); }
+        }
+    }
+
+    var st = _proc_wait(pid);
+    var code = 0 - 1;
+    if (st >= 0) {
+        if (WIFSIGNALED(st) == 0) { code = WEXITSTATUS(st); }
+    }
+    store64(res, code);
+    store64(res + 8, str_new(obuf, on));
+    store64(res + 16, str_new(ebuf, en));
+    store64(res + 24, 1);
+    return res;
+}
+#endif
 
 # szal_exec: run a PATH-resolved command (no shell) and report exit/stdout/stderr. Mirrors Exec::call
 # (process_tools.rs 29-107).
@@ -223,11 +450,16 @@ fn _exec_handler(args, claims) {
     }
 
     var res = _proc_run(argv, cwd_c);
-    if (load64(res + 24) == 0) {
+    if (load64(res + 24) != 1) {
         var eb = str_builder_new();
         str_builder_add_cstr(eb, "command failed: ");
         str_builder_add(eb, command);
-        str_builder_add_cstr(eb, " not found");
+        if (load64(res + 24) == 2) {
+            str_builder_add_cstr(eb, " could not be started: ");
+            str_builder_add_cstr(eb, load64(res + 32));
+        } else {
+            str_builder_add_cstr(eb, " not found");
+        }
         var er = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(eb));
         return str_data(er);
     }
@@ -244,9 +476,10 @@ fn _exec_handler(args, claims) {
     return str_data(r);
 }
 
-# szal_pid: the current process id (getpid syscall 39). Mirrors Pid::call (process_tools.rs 118-123).
+# szal_pid: the current process id (sys_getpid: getpid#39 on Linux x86_64, #2 on agnos). Mirrors Pid::call
+# (process_tools.rs 118-123).
 fn _pid_handler(args, claims) {
-    var p = syscall(39);
+    var p = sys_getpid();
     var ps = str_from_int(p);
     var r = szal_result_ok(ps);
     return str_data(r);
@@ -277,19 +510,34 @@ fn _which_handler(args, claims) {
     }
     var command = bayan_json_v_str(cv);
 
+    var out = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(out, str_from("command"), bayan_json_v_str_new(command));
+    #ifdef CYRIUS_TARGET_AGNOS
+    # agnos ships no `which`: look the name up as szal_exec would. A path form is never found
+    # (szal_exec refuses one), so this cannot probe for files outside PATH.
+    var full = 0;
+    if (_proc_cmd_has_path(command) == 0) {
+        if (str_len(command) > 0) { full = _proc_path_lookup(str_cstr(command)); }
+    }
+    if (full != 0) {
+        bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(1));
+        bayan_json_v_obj_set(out, str_from("path"), bayan_json_v_str_new(str_from(full)));
+    } else {
+        bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(0));
+    }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     var argv = vec_new();
     vec_push(argv, str_cstr(str_from("which")));
     vec_push(argv, str_cstr(command));
     var res = _proc_run(argv, 0);
-
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("command"), bayan_json_v_str_new(command));
     if (load64(res + 24) == 1 && load64(res) == 0) {
         bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(1));
         bayan_json_v_obj_set(out, str_from("path"), bayan_json_v_str_new(_proc_trim_end(load64(res + 8))));
     } else {
         bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(0));
     }
+    #endif
     var r = szal_result_ok_json(out);
     return str_data(r);
 }

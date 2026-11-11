@@ -23,13 +23,19 @@ fn _git_parse_args(args) {
 
 # Run `git` with the cstr argv `argv` in `cwd_c` (0 = inherit). Returns { ok@0, output Str@8 }:
 # ok=1 + trimmed stdout on exit 0; ok=0 + trimmed stderr on failure; ok=0 + "git not available" if
-# git is missing. Mirrors git_cmd (git_tools.rs 22-35).
+# git is missing; ok=0 + the reason when it was found but not started (agnos: a refused spawn, or a
+# `path`, since no working directory can be set there). Mirrors git_cmd (git_tools.rs 22-35).
 fn _git_cmd(argv, cwd_c) {
     var res = _proc_run(argv, cwd_c);
     var out = alloc(16);
     if (load64(res + 24) == 0) {
         store64(out, 0);
         store64(out + 8, str_from("git not available"));
+        return out;
+    }
+    if (load64(res + 24) != 1) {
+        store64(out, 0);
+        store64(out + 8, str_from(load64(res + 32)));
         return out;
     }
     if (load64(res) == 0) {

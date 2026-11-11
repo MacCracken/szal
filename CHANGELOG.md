@@ -7,6 +7,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.3] — 2026-11-11
+
+`dist/szal-mcp.cyr` now builds and runs on **agnos**, fixing the issue hoosh 2.12.1 filed. Also
+bote-core 3.8.9 → **3.8.15**, its latest release. cyrius 6.7.18, majra 2.13.0 and ai-hwaccel 2.5.6
+were already each one's latest (checked against GitHub), so they did not move. Linux behaviour is
+unchanged. **1,566 assertions across 47 test files**, the same per suite, plus 5 fuzz harnesses
+(356,290 properties) and 15 benchmarks, 0 failures. The new agnos smoke passes 27 gates on agnos
+1.57.19. `rust-old/` untouched.
+
+### Fixed
+- **The MCP bundle did not compile for agnos** (`cyrius build --agnos`): `'sys_waitpid' expects 1
+  argument, got 3`, then `sys_dup2` / `sys_execve` undefined. `szal_exec`'s child setup is Linux's,
+  and agnos has no dup2 and no execve. A consumer had to leave all 54 tools out of its agnos build,
+  as hoosh 2.12.1 does. `szal_exec` now has an agnos path (`#ifdef CYRIUS_TARGET_AGNOS`, in
+  `src/mcp_tools_process.cyr`):
+  - the program is started from disk with a real argv (`sys_spawn_argv`, `SPAWN_F_CLEANFD`);
+  - its stdout and stderr go to two pipes (`sys_exec_redirect` / `_add`), which are read without
+    blocking, in turn, to EOF, and then the child is reaped (`WAIT_BLOCK`). An agnos pipe holds
+    4080 B, so reading one pipe to EOF first deadlocks on a child that fills the other;
+    mutation-checked;
+  - PATH is searched with a stat (agnos's `access` answers -1 for every path), and an unset PATH
+    reads as `/bin`;
+  - a kernel refusal (`-SPAWN_E_*`: more than 16 argv entries, …) is `command failed: <cmd> could
+    not be started: <reason>`;
+  - a signal death is `exit_code -1`, which is Rust's answer.
+
+  The Linux fork / execve path is the same code as before.
+- **Raw Linux syscall numbers reached agnos.** No other tool failed to compile, but five bundle
+  sites made Linux-numbered calls that are other calls on agnos:
+  - `szal_pid`'s `syscall(39)`, agnos's framebuffer `blit#39`;
+  - `szal_validate_path`'s getcwd `syscall(79)`, `blk_info#79`;
+  - PATH lookup's `syscall(21)`, `epoll_wait#21`;
+  - the file tools' newfstatat #262 and `szal_system_info`'s sched_getaffinity #204, which are not
+    agnos calls at all.
+
+  Each now uses the stdlib's per-target name (`sys_getpid`, `SYS_GETCWD`, `sys_access`, `sys_chdir`,
+  `sys_fstatat(AT_FDCWD, …)`), which is the same number on Linux x86_64. Where the cyrius 6.7.18
+  agnos peer has no equivalent, szal declines on agnos:
+  - `szal_which` searches PATH itself (agnos ships no `which`);
+  - `szal_system_info` reports `"os": "agnos"`, `cpus: 0`;
+  - every tool that takes a path is refused, because the peer has no getcwd and szal will not guess
+    a root to confine to;
+  - a `cwd` or a git `path` is refused, never run in another directory.
+
+  parity-notes **§26**.
+- `_proc_run`'s result has a third state, *found but not started* (`ran` = 2, with a reason). The git
+  and net tools treat anything but *ran* as failure, so on agnos a refused `path` cannot read as an
+  empty success. On Linux `ran` is still only 0 or 1.
+
+### Added
+- **`scripts/agnos-smoke.sh [agnos-checkout]`**: runs the bundle on a real agnos kernel under QEMU.
+  - It builds `tests/agnos/szal_agnos.cyr`, which drives 22 checks through bote's codec, and
+    `tests/agnos/szal_agnos_child.cyr`, the program `szal_exec` runs.
+  - It seeds them as `/bin/agnsh` and `/bin/szhelper` on a plain kernel, using agnos's ring-3
+    harness, and gates on the results.
+  - The agnos checkout is only read: the kernel is built in a temporary copy, or taken from
+    `AGNOS_KERNEL`.
+  - It passes on agnos 1.57.19 (KVM).
+- **CI: "Consumer bundle builds for agnos"** compiles `tests/szal_consumer_bundle.tcyr` and the two
+  agnos programs with `--agnos`. An agnos binary cannot run on the runner. The harness manifest names
+  the new files.
+- `src/mcp_bundle.cyr` (the bundle's contract header) gains a TARGETS paragraph: what each tool does
+  on agnos.
+
+### Changed — dependencies
+- **bote-core 3.8.9 → 3.8.15** (10,922 → 17,340 lines). 3.8.10 – 3.8.15 grow schema judging
+  (`$ref`, `pattern` / `multipleOf`, `patternProperties`, `format`, `$dynamicRef` /
+  `$recursiveRef`, the unevaluated keywords) and refuse at registration schemas the official client
+  cannot compile. szal's property schemas are plain: all 54 tools register, and every dispatcher-path
+  test passes unchanged.
+  - Every bote fn szal calls keeps its signature (20 from `src/` and `tests/`).
+  - The requires block (`hashmap`, `sys`), the minimum cyrius (6.7.13) and the `sakshi` requirement
+    are unchanged.
+  - The main build prints the same 21 warnings.
+- `scripts/consumer-check.sh` passes generic and against **hoosh 2.12.0**, its latest release, which
+  vendors the same three files (`cmp` clean): nothing collides, the bundle adds no duplicate
+  warning, and `tools/list` = 55.
+
+### Issues
+- `2026-11-11-szal-mcp-does-not-build-for-agnos.md` (from hoosh) is closed and moved to
+  `docs/development/issues/archive/` with its resolution on top. What remains is hoosh's step:
+  dropping its agnos guards when it vendors this bundle.
+- The 2026-10-05 channels issue stays open. New finding: its stream / parallel suites do not compile
+  for `--win`, because the vendored majra 2.13.0's `cpq_*` calls futex guarded only for agnos. The
+  Windows half waits on majra.
+
 ## [2.3.2] — 2026-11-04
 
 bote-core 3.8.4 → **3.8.9**, its latest release (checked against GitHub), which fixes the issue szal

@@ -5,7 +5,7 @@
 
 ## Version
 
-**2.3.2** (2026-11-04) — Rust→Cyrius port. Rust 1.2.0 (13172 lines) frozen at `rust-old/` (git tag
+**2.3.3** (2026-11-11) — Rust→Cyrius port. Rust 1.2.0 (13172 lines) frozen at `rust-old/` (git tag
 `1.2.0`) as the parity oracle. `VERSION` is the single source of truth; `cyrius.cyml` reads
 `${file:VERSION}`, and `scripts/version-bump.sh` also writes the one derived copy, `var SZAL_VERSION`
 in `src/mcp_tools_engine.cyr` (what `szal_server_info` reports; CI cross-checks the two).
@@ -15,7 +15,8 @@ in `src/mcp_tools_engine.cyr` (what `szal_server_info` reports; CI cross-checks 
 - **Cyrius pin**: `6.7.18` (`cyrius.cyml [package].cyrius`), cyrius's latest at 2.3.1. Suite at
   this pin: **1,566 assertions across 47 test files**, 5 fuzz harnesses (356,290 properties), 15
   benchmarks, main — 0 failures: the 1,495 of 2.3.0, the same per suite on 6.6.20, 6.7.9 and 6.7.18,
-  plus 70 for the 2.3.1 argument fix and 1 for bote 3.8.9's refusal (2.3.2). (2.2.0 recorded 1,494; its tree counts 1,495 on 6.6.6 too.) History: 6.1.33 (M0) → 6.1.34 → 6.1.35 → 6.1.36 → 6.1.37 →
+  plus 70 for the 2.3.1 argument fix and 1 for bote 3.8.9's refusal (2.3.2); 2.3.3 (bote-core 3.8.15,
+  the agnos bundle) adds no assertion to the Linux suites. (2.2.0 recorded 1,494; its tree counts 1,495 on 6.6.6 too.) History: 6.1.33 (M0) → 6.1.34 → 6.1.35 → 6.1.36 → 6.1.37 →
   6.2.2 → 6.5.2 → 6.5.35 → 6.6.2 → 6.6.6 → 6.6.20 → 6.7.9 → 6.7.18. At 2.2.1 and 2.3.0 the vendored
   libraries followed the pin (each at its last release pinned to it); at 2.3.1 each is at its
   latest release, which pins 6.7.18 anyway.
@@ -505,6 +506,7 @@ cyrius build --strict --no-deps tests/szal_<mod>.tcyr build/test_<mod> && ./buil
 cyrius distlib mcp                                           # regenerate dist/szal-mcp.cyr + .deps
 scripts/scan-collisions.sh --check                           # cross-kind + intra-szal collisions
 scripts/consumer-check.sh [../hoosh]                         # the bundle against a consumer
+scripts/agnos-smoke.sh [../agnos]                            # the bundle on agnos, under QEMU (local)
 ```
 
 szal has zero git deps (all three libraries vendored at `src/vendor/`), so `cyrius lib sync` +
@@ -512,22 +514,22 @@ szal has zero git deps (all three libraries vendored at `src/vendor/`), so `cyri
 `cyrius.lock` — commit it when the pin changes.
 **CI (`.github/workflows/ci.yml`)**: harness manifest → install the pin → verify toolchain == pin →
 `cyrius lib sync` → build → collision scan → consumer bundle (regenerate + no drift + generic
-consumer scan) → lint, `fmt --check` and `doc --check` over `src/*.cyr` → the 47 suites
+consumer scan) → the bundle and `tests/agnos/*.cyr` compiled with `--agnos` → lint, `fmt --check` and `doc --check` over `src/*.cyr` → the 47 suites
 (`timeout 300` each) → fuzz → benchmarks `--dry-run`; a docs job checks `VERSION` =
 `cyrius.cyml` = `SZAL_VERSION`.
 
 ## Dependencies
 
-Every dependency is at its **latest release** (2.3.1, checked against GitHub), all three pinned to
+Every dependency is at its **latest release** (re-checked against GitHub at 2.3.3), all three pinned to
 cyrius 6.7.18 — szal's pin and cyrius's latest — and szal has **zero git deps**.
 
 - **stdlib** — `cyrius lib sync` at the 6.7.18 snapshot (58 files, plus 7 the build pulls in;
   bayan 1.11.1, sigil 3.13.15, patra 1.16.6, sakshi 2.5.10); `math` / `trait` resolve from the
   snapshot (see Toolchain).
-- **majra 2.13.0**, **bote-core 3.8.9**, **ai-hwaccel 2.5.6** — vendored at `src/vendor/`
+- **majra 2.13.0**, **bote-core 3.8.15**, **ai-hwaccel 2.5.6** — vendored at `src/vendor/`
   **byte-for-byte** from their release tags (`scripts/sync-{majra,bote,ai-hwaccel}.sh <checkout>
-  <tag>` use `git show <tag>:…` and check the dist's `# Version:` line). hoosh 2.9.14 uses the same
-  majra and ai-hwaccel, and bote-core 3.8.3. bote-core 3.8.6+ refuses a request that names a JSON
+  <tag>` use `git show <tag>:…` and check the dist's `# Version:` line). hoosh 2.12.0 vendors the
+  same three files. bote-core 3.8.6+ refuses a request that names a JSON
   key twice (`-32600`) before dispatch. szal renames nothing inside them — szal renames its own
   side (ADR 0002). bote-core 3.4+ calls sakshi without including it, so `sakshi` must stay in
   `[deps].stdlib`; it needs cyrius ≥ 6.7.13. Maintenance record: [`majra-vendoring.md`](majra-vendoring.md).
@@ -544,10 +546,15 @@ cyrius 6.7.18 — szal's pin and cyrius's latest — and szal has **zero git dep
 ## Consumers
 
 - **hoosh** — `dist/szal-mcp.cyr` (+ `.deps`) is built for it: the 54 MCP tools, registered into
-  hoosh's own dispatcher with `szal_register_into`. Checked at 2.3.2 against **hoosh 2.9.14** (its
-  latest release, cyrius 6.7.18, extracted from the tag with `lib/ai-hwaccel.cyr` supplied from
-  szal's identical copy): `scripts/consumer-check.sh <checkout>` passes — the bundle adds no duplicate
-  warning, nothing collides, `tools/list` = 55. hoosh must add only `math` to its `[deps] stdlib`.
+  hoosh's own dispatcher with `szal_register_into`. Checked at 2.3.3 against **hoosh 2.12.0** (its
+  latest release, cyrius 6.7.18, extracted from the tag with its `lib/` filled from local files that
+  match its `cyrius.lock` hashes): `scripts/consumer-check.sh <checkout>` passes — the bundle adds no
+  duplicate warning, nothing collides, `tools/list` = 55. hoosh must add only `math` to its `[deps]
+  stdlib`. **On agnos** (hoosh serves there since 2.10.1) the bundle compiles from 2.3.3, which CI
+  checks, and `scripts/agnos-smoke.sh [../agnos]` boots it on a real agnos kernel under QEMU (passes
+  on agnos 1.57.19). The process tools work there; every tool that takes a path is refused until the
+  cyrius agnos peer wraps getcwd (parity-notes §26). hoosh 2.12.1 left the bundle out of its agnos
+  build; it can drop those guards with 2.3.3.
   The bundle needs a cyrius ≥ 6.6.13 stdlib (`bayan_json_v_obj_get_by_cstr`); the bote-core it sits
   on needs ≥ 6.7.13 and `sakshi`. Through bote 3.4.8+ the dispatcher checks each `tools/call`'s
   arguments against the tool's schema before szal's handler sees them. A consumer should take
@@ -558,13 +565,14 @@ cyrius 6.7.18 — szal's pin and cyrius's latest — and szal has **zero git dep
 
 ## Next — ▶ START HERE (handoff)
 
-**Where it stands (2.3.2):** M1 ✅, M2 ✅, M3 ✅ — 43 ported modules, the six execution modes, the
-54-tool MCP surface; 47 test files / 1,566 assertions, 5 fuzz harnesses, 15 benchmarks, all green on
-cyrius 6.7.18; `rust-old/` untouched. One open issue, information only:
+**Where it stands (2.3.3):** M1 ✅, M2 ✅, M3 ✅ — 43 ported modules, the six execution modes, the
+54-tool MCP surface, and the MCP bundle on agnos as well as Linux; 47 test files / 1,566 assertions,
+5 fuzz harnesses, 15 benchmarks, all green on cyrius 6.7.18; the agnos smoke green on agnos 1.57.19;
+`rust-old/` untouched. One open issue, information only:
 [`issues/2026-10-05-cyrius-6616-channels-block-on-macos-and-windows.md`](issues/2026-10-05-cyrius-6616-channels-block-on-macos-and-windows.md)
-— it closes once the stream / parallel suites run on arm64 macOS and Windows. (The bote duplicate-key
-issue behind ADR 0003 was fixed at bote 3.8.6 and is archived on both sides.) Release history is
-CHANGELOG.md; this section is only what to do next.
+— it closes once the stream / parallel suites run on arm64 macOS and Windows; at 2.3.3 those suites
+do not compile for `--win`, because the vendored majra calls futex there. (hoosh's agnos report was
+fixed at 2.3.3 and is archived.) Release history is CHANGELOG.md; this section is only what to do next.
 
 1. **M4 — verification** (roadmap): port the remaining Rust assertions across the split suites;
    `cyrius audit` + `cyrius capacity --check`; `docs/benchmarks-rust-v-cyrius.md` (the prerequisite
@@ -579,7 +587,11 @@ CHANGELOG.md; this section is only what to do next.
    For the next one, the same procedure as 2.3.1 (majra-vendoring.md §13): re-provision `lib/` from
    empty, read cyrius's ecosystem-migration notes from 6.7.19 on, re-check what bote-core needs from
    a consumer, and re-measure parity-notes §25 if bayan's JSON parser changes again.
-5. **Open perf finding:** `engine_sequential_10` costs ~11.5 ms vs ~116 µs without a timeout — the
+5. **agnos path tools:** when the cyrius agnos peer wraps `getcwd#113` / `chdir#112` (agnos 1.57.18),
+   give `_mcp_getcwd` and `_proc_run` their agnos paths and drop the refusals (parity-notes §26). That
+   also needs an agnos `_fs_stat`: `sys_fstatat` is a -ENOSYS stub there, and agnos's stat record is
+   48 bytes with another layout. Re-run `scripts/agnos-smoke.sh` and adjust its fails-closed checks.
+6. **Open perf finding:** `engine_sequential_10` costs ~11.5 ms vs ~116 µs without a timeout — the
    `sleep_ms(1)` poll in `_run_attempt` (`engine_step_exec.cyr`) dominates per-step cost.
 
 See [`roadmap.md`](roadmap.md), [`port-plan.md`](port-plan.md) (per-module spec),

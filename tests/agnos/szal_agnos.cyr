@@ -1,0 +1,156 @@
+# szal_agnos.cyr — dist/szal-mcp.cyr on the real agnos kernel, driven the way hoosh drives it: JSON-RPC
+# through bote's codec on a dispatcher this program builds (szal 2.3.3; the bundle did not compile for
+# agnos through 2.3.2 — docs/development/issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md).
+#
+# Covers what is agnos-specific in the bundle: szal_exec through spawn_path#43 (argv, exit code, stdout
+# and stderr on two pipes, both drained past the 4080-byte pipe ring, PATH defaulting to /bin, the
+# kernel's refusal of 17 entries and the next spawn unaffected by it), szal_which's own lookup,
+# szal_pid, szal_system_info's "agnos", and the path tools refusing (no getcwd in the 6.7.18 agnos peer).
+#
+# NOT a CI suite: an agnos binary does not run on Linux. CI compiles the bundle for agnos
+# (tests/szal_consumer_bundle.tcyr with --agnos); scripts/agnos-smoke.sh builds this program and
+# tests/agnos/szal_agnos_child.cyr, seeds them as /bin/agnsh and /bin/szhelper on a plain agnos kernel
+# (agnos's own ring-3 harness), boots it under QEMU and gates on the lines below. It prints
+# SZX-OK / SZX-FAIL <name> per check, then SZX-DONE pass=P fail=F and SZX-EXIT 0, and always exits 0
+# (a non-zero exit drops kybernet into the emergency shell).
+#
+#   cyrius build --no-deps --agnos tests/agnos/szal_agnos.cyr build/szal_agnos   (from the szal root)
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/io.cyr"
+include "lib/bayan.cyr"
+include "lib/chrono.cyr"
+include "lib/sakshi.cyr"
+include "lib/thread.cyr"
+include "lib/fs.cyr"
+include "lib/args.cyr"
+include "lib/sys.cyr"
+include "lib/ct.cyr"
+include "lib/keccak.cyr"
+include "lib/sigil.cyr"
+include "lib/random.cyr"
+include "lib/math.cyr"
+include "lib/net.cyr"
+include "src/vendor/bote-core.cyr"
+include "src/vendor/majra.cyr"
+include "dist/szal-mcp.cyr"
+
+var agx_pass = 0;
+var agx_fail = 0;
+fn agx_put(s) { sys_write(1, s, strlen(s)); return 0; }
+fn agx_putstr(s) { sys_write(1, str_data(s), str_len(s)); return 0; }
+fn agx_check(ok, name, detail) {
+    if (ok == 1) { agx_put("SZX-OK "); agx_pass = agx_pass + 1; } else { agx_put("SZX-FAIL "); agx_fail = agx_fail + 1; }
+    agx_put(name);
+    agx_put(" :: ");
+    agx_putstr(detail);
+    agx_put("\n");
+    return 0;
+}
+
+fn agx_call(d, name, args_json) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, "\",\"arguments\":");
+    str_builder_add_cstr(sb, args_json);
+    str_builder_add_cstr(sb, "}}");
+    var msg = str_builder_build(sb);
+    var out = codec_process_message(str_data(msg), d, 0);
+    var o = bayan_json_v_parse(str_from(out));
+    return bayan_json_v_obj_get_by_cstr(o, "result");
+}
+fn agx_is_err(res) { return bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(res, "isError")); }
+fn agx_text(res) {
+    var c = bayan_json_v_obj_get_by_cstr(res, "content");
+    return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(c, 0), "text"));
+}
+fn agx_obj(res) { return bayan_json_v_parse(agx_text(res)); }
+fn agx_int(o, k) { return bayan_json_v_int(bayan_json_v_obj_get_by_cstr(o, k)); }
+fn agx_str(o, k) { return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(o, k)); }
+fn agx_bool(o, k) { return bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(o, k)); }
+fn agx_has(s, needle) { return str_contains_cstr(s, needle); }
+
+fn agx_main() {
+    alloc_init();
+    var d = dispatcher_new(tool_registry_new());
+    var rr = szal_register_into(d);
+    agx_check(rr == 0, "register", str_from("szal_register_into"));
+    var tl = szal_all_tools();
+    agx_check(vec_len(tl) == 54, "tools-54", str_from_int(vec_len(tl)));
+
+    var r1 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"7\",\"a b\",\"\"]}");
+    var t1 = agx_text(r1);
+    var o1 = agx_obj(r1);
+    agx_check(agx_is_err(r1) == 0, "exec-runs", t1);
+    agx_check(agx_int(o1, "exit_code") == 7, "exec-exit-code", t1);
+    agx_check(str_eq_cstr(agx_str(o1, "stdout"), "SZH-OUT argc=5 [a b] []") == 1, "exec-stdout-argv", t1);
+    agx_check(str_eq_cstr(agx_str(o1, "stderr"), "SZH-ERR") == 1, "exec-stderr", t1);
+    agx_check(agx_bool(o1, "success") == 0, "exec-success-false", t1);
+
+    var r2 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"0\"]}");
+    var o2 = agx_obj(r2);
+    agx_check(agx_int(o2, "exit_code") == 0 && agx_bool(o2, "success") == 1, "exec-success-true", agx_text(r2));
+
+    var r3 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"big\",\"9000\"]}");
+    var o3 = agx_obj(r3);
+    var d3 = str_builder_new();
+    str_builder_add_cstr(d3, "exit=");
+    str_builder_add_int(d3, agx_int(o3, "exit_code"));
+    str_builder_add_cstr(d3, " out=");
+    str_builder_add_int(d3, str_len(agx_str(o3, "stdout")));
+    str_builder_add_cstr(d3, " err=");
+    str_builder_add_int(d3, str_len(agx_str(o3, "stderr")));
+    agx_check(agx_int(o3, "exit_code") == 3 && str_len(agx_str(o3, "stdout")) == 9000 && str_len(agx_str(o3, "stderr")) == 9000,
+      "exec-both-pipes-past-the-ring", str_builder_build(d3));
+
+    var r4 = agx_call(d, "szal_exec", "{\"command\":\"nosuchprog\"}");
+    agx_check(agx_is_err(r4) == 1 && agx_has(agx_text(r4), "nosuchprog not found") == 1, "exec-not-found", agx_text(r4));
+    var r5 = agx_call(d, "szal_exec", "{\"command\":\"/bin/szhelper\"}");
+    agx_check(agx_is_err(r5) == 1 && agx_has(agx_text(r5), "plain executable name") == 1, "exec-path-refused", agx_text(r5));
+    var r6 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"0\"],\"cwd\":\"/\"}");
+    agx_check(agx_is_err(r6) == 1, "exec-cwd-refused", agx_text(r6));
+    var r7 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\",\"13\",\"14\",\"15\",\"16\"]}");
+    agx_check(agx_is_err(r7) == 1 && agx_has(agx_text(r7), "could not be started") == 1, "exec-17-args-refused", agx_text(r7));
+    var r7b = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"5\"]}");
+    agx_check(agx_int(agx_obj(r7b), "exit_code") == 5, "exec-after-refusal", agx_text(r7b));
+
+    var w1 = agx_call(d, "szal_which", "{\"command\":\"szhelper\"}");
+    var wo1 = agx_obj(w1);
+    agx_check(agx_bool(wo1, "found") == 1 && str_eq_cstr(agx_str(wo1, "path"), "/bin/szhelper") == 1, "which-found", agx_text(w1));
+    var w2 = agx_call(d, "szal_which", "{\"command\":\"nosuchprog\"}");
+    agx_check(agx_bool(agx_obj(w2), "found") == 0, "which-missing", agx_text(w2));
+    var w3 = agx_call(d, "szal_which", "{\"command\":\"/bin/szhelper\"}");
+    agx_check(agx_bool(agx_obj(w3), "found") == 0, "which-path-form", agx_text(w3));
+
+    var p1 = agx_call(d, "szal_pid", "{}");
+    agx_check(str_eq(agx_text(p1), str_from_int(sys_getpid())) == 1, "pid", agx_text(p1));
+
+    var s1 = agx_call(d, "szal_system_info", "{}");
+    var so = agx_obj(s1);
+    agx_check(str_eq_cstr(agx_str(so, "os"), "agnos") == 1 && agx_int(so, "cpus") == 0, "system-info", agx_text(s1));
+    var c1 = agx_call(d, "szal_cwd", "{}");
+    agx_check(agx_is_err(c1) == 1, "cwd-fails-closed", agx_text(c1));
+    var f1 = agx_call(d, "szal_file_read", "{\"path\":\"/etc/hostname\"}");
+    agx_check(agx_is_err(f1) == 1, "file-read-fails-closed", agx_text(f1));
+    var u1 = agx_call(d, "szal_uuid", "{\"count\":2}");
+    agx_check(agx_is_err(u1) == 0, "uuid", agx_text(u1));
+
+    agx_put("SZX-DONE pass=");
+    agx_putstr(str_from_int(agx_pass));
+    agx_put(" fail=");
+    agx_putstr(str_from_int(agx_fail));
+    agx_put("\nSZX-EXIT 0\n");
+    return 0;
+}
+var agx_r = agx_main();
+syscall(SYS_EXIT, 0);
