@@ -66,6 +66,7 @@ include "lib/fs.cyr"
 include "lib/process.cyr"
 include "src/vendor/ai-hwaccel.cyr"
 include "src/vendor/majra.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -268,8 +269,8 @@ fn main() {
     }
     assert_eq(bad_c, 0, "every join driver ran all its spawn/join rounds to completion");
 
-    # Retire the watchdog before returning: the test epilogue calls SYS_EXIT, which retires only
-    # the calling thread, so a live watchdog would keep the process alive until its budget expires.
+    # Retire the watchdog before returning: one that is still counting while the summary is made could
+    # report a hang that is none.
     store64(wd + SWD_DONE, 1);
     thread_join(wdt);
 
@@ -278,4 +279,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

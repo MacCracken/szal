@@ -27,7 +27,7 @@
 #
 # Usage: include "src/sql_store.cyr" (after storage.cyr + engine_result.cyr + lib/patra.cyr).
 # Requires: lib/patra.cyr (patra_*), lib/trait.cyr (trait_obj_new), src/storage.cyr (ExecutionRecord
-#   + execution_record_to_json/from_json + the ExecutionStore vtable slot constants ES_*/ES_VTABLE_SIZE),
+#   + execution_record_to_json/from_json + the ExecutionStore vtable slot constants ES_*),
 #   lib/str.cyr, lib/vec.cyr, lib/string.cyr (memcpy).
 # Naming: public symbols are sqlite_store_-prefixed (echoing Rust SqliteExecutionStore); the engine
 #   sink vtable + slot fns are internal (_sql_es_).
@@ -175,18 +175,16 @@ fn _sql_es_get(db, eid) { return sqlite_store_get(db, eid); }
 fn _sql_es_list(db, flow_filter) { return sqlite_store_list(db, flow_filter); }
 fn _sql_es_remove(db, eid) { return sqlite_store_remove(db, eid); }
 
-var _sql_es_vt = 0;
+# Shared vtable for the adapter (static storage, as storage.cyr's _ims_vt).
+var _sql_es_vt: i64[4];
 
 fn _sql_es_vtable() {
-    if (_sql_es_vt == 0) {
-        var vt = alloc(ES_VTABLE_SIZE);
-        store64(vt + 0, &_sql_es_save);
-        store64(vt + 8, &_sql_es_get);
-        store64(vt + 16, &_sql_es_list);
-        store64(vt + 24, &_sql_es_remove);
-        _sql_es_vt = vt;
-    }
-    return _sql_es_vt;
+    var vt = &_sql_es_vt;
+    store64(vt + 0, &_sql_es_save);
+    store64(vt + 8, &_sql_es_get);
+    store64(vt + 16, &_sql_es_list);
+    store64(vt + 24, &_sql_es_remove);
+    return vt;
 }
 
 # Adapt the store to the synchronous ExecutionStore trait object the engine consumes (the data ptr

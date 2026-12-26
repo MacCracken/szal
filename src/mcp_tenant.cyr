@@ -13,8 +13,9 @@
 # in Rust, NOT used by check_tenant_quota — the actual limiter is the shared TENANT_LIMITER
 # (100/s burst 500) keyed per tenant_id; quota.max_requests_per_sec is descriptive metadata.
 #
-# Usage: include AFTER src/vendor/majra.cyr + lib/bayan.cyr + lib/hashmap.cyr + lib/str.cyr +
-#   lib/result.cyr + lib/vec.cyr. Requires those + lib/alloc.cyr.
+# Usage: include AFTER src/vendor/majra.cyr + src/mcp_pool.cyr (_szal_ratelimit_*) + lib/bayan.cyr +
+#   lib/hashmap.cyr + lib/str.cyr + lib/result.cyr + lib/vec.cyr. Requires those + lib/alloc.cyr +
+#   lib/freelist.cyr + lib/syscalls.cyr.
 
 # --- TenantQuota: { rate_f64@0 (f64 bits), max_concurrent_flows@8 } ---
 enum TenantQuotaL {
@@ -112,7 +113,7 @@ fn tenant_ctx_to_json(c) {
         bayan_json_v_obj_set(o, str_from("allowed_tools"), bayan_json_v_null());
     }
 
-    return bayan_json_v_build(o);
+    return _szal_json_build(o);
 }
 
 # Rebuild a TenantCtx from a parsed json_v object. serde-default lenient: missing/null Option fields
@@ -131,11 +132,11 @@ fn _tenant_ctx_from_v(o) {
     var q_v = bayan_json_v_obj_get_by_cstr(o, "quota");
     if (q_v != 0) {
         var r_v = bayan_json_v_obj_get_by_cstr(q_v, "max_requests_per_sec");
-        if (bayan_json_v_is_float(r_v) == 1 || bayan_json_v_is_int(r_v) == 1) {
+        if (bayan_json_v_is_float(r_v) == 1 || _szal_json_is_int(r_v) == 1) {
             rate = bayan_json_v_float(r_v);
         }
         var mf_v = bayan_json_v_obj_get_by_cstr(q_v, "max_concurrent_flows");
-        if (bayan_json_v_is_int(mf_v) == 1) { max_flows = bayan_json_v_int(mf_v); }
+        if (_szal_json_is_u64(mf_v) == 1) { max_flows = _szal_json_u32(mf_v); }
     }
 
     var allowed = 0;
@@ -156,12 +157,12 @@ fn _tenant_ctx_from_v(o) {
 
 # Deserialize a TenantCtx from a JSON object Str. Inverse of tenant_ctx_to_json; 0 on parse error.
 fn tenant_ctx_from_json(json) {
-    var o = bayan_json_v_parse(json);
+    var o = _szal_json_parse(json);
     if (o == 0) { return 0; }
     return _tenant_ctx_from_v(o);
 }
 
-# --- TenantRegistry: { map@0 (map_new_str), mutex@8 } ---
+# --- TenantRegistry: { map@0 (map_new_str), mutex@8 (the cell itself) } ---
 enum TenantRegL {
     TR_MAP = 0;
     TR_MUTEX = 8;
@@ -169,25 +170,35 @@ enum TenantRegL {
 }
 
 # Create an empty tenant registry (mutex-guarded Str-keyed map).
+# All of it comes from the freelist, because the global one below outlives any alloc scope its first
+# user has open (mcp_pool.cyr's STORAGE note). It asks for the freelist by name and opens no scope over
+# it: alloc_push refuses once a thread has started, and the map would then start on the default heap
+# while tenant_register gives its outgrown tables back to the freelist. The contexts registered in it
+# stay the caller's.
 fn tenant_registry_new() {
-    var r = alloc(TR_SIZE);
-    store64(r + TR_MAP, map_new_str());
-    store64(r + TR_MUTEX, mutex_new());
+    var r = fl_alloc(TR_SIZE);
+    store64(r + TR_MAP, map_new_str_a(fl_allocator()));
+    store64(r + TR_MUTEX, 0);    # a zeroed cell is a free lock (lib/sync.cyr)
     return r;
 }
 
 # Register (overwrites any existing entry for the same id). Keyed by the ctx's own tenant_id Str.
+# Ends the process when there is no memory for a bigger map, as map_set does: a tenant that is not in
+# the map counts as unknown, and an unknown tenant has no limit.
 fn tenant_register(reg, ctx) {
-    var mtx = load64(reg + TR_MUTEX);
+    var mtx = reg + TR_MUTEX;
     mutex_lock(mtx);
-    map_set(load64(reg + TR_MAP), tenant_ctx_id(ctx), ctx);
+    if (map_set_a(fl_allocator(), load64(reg + TR_MAP), tenant_ctx_id(ctx), ctx) < 0) {
+        sys_write(2, "szal: no memory to register a tenant\n", 37);
+        sys_exit_group(1);
+    }
     mutex_unlock(mtx);
     return 0;
 }
 
 # Look up a tenant by id (Str). Returns the TenantCtx ptr or 0 (not found).
 fn tenant_get(reg, id) {
-    var mtx = load64(reg + TR_MUTEX);
+    var mtx = reg + TR_MUTEX;
     mutex_lock(mtx);
     var ctx = map_get(load64(reg + TR_MAP), id);
     mutex_unlock(mtx);
@@ -196,7 +207,7 @@ fn tenant_get(reg, id) {
 
 # Remove a tenant from the registry.
 fn tenant_deregister(reg, id) {
-    var mtx = load64(reg + TR_MUTEX);
+    var mtx = reg + TR_MUTEX;
     mutex_lock(mtx);
     map_delete(load64(reg + TR_MAP), id);
     mutex_unlock(mtx);
@@ -218,7 +229,7 @@ var _tenant_limiter = 0;
 # Accessor for the lazily-initialised shared per-tenant rate limiter (Rust's TENANT_LIMITER).
 fn tenant_limiter() {
     if (_tenant_limiter == 0) {
-        _tenant_limiter = ratelimit_new(100000, 500);
+        _tenant_limiter = _szal_ratelimit_new(100000, 500);
     }
     return _tenant_limiter;
 }
@@ -229,7 +240,7 @@ fn check_tenant_quota(tenant_id) {
     if (tenant_get(tenant_registry(), tenant_id) == 0) {
         return Ok(0);
     }
-    if (ratelimit_check(tenant_limiter(), str_cstr(tenant_id)) == 1) {
+    if (_szal_ratelimit_check(tenant_limiter(), str_cstr(tenant_id)) == 1) {
         return Ok(0);
     }
     var sb = str_builder_new();

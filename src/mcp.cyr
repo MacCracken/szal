@@ -15,9 +15,10 @@
 # SECURITY — szal_validate_path: Rust uses `tokio::fs::canonicalize` (resolves symlinks + `..`). Cyrius has
 # no fs canonicalize, so this is a **lexical** normalizer (component-walk resolving `.`/`..`) + CWD
 # confinement (port-plan §4 row 24). It rejects absolute paths outside cwd and `..` escapes — the
-# exact traversal cases the Rust tests assert. Symlink resolution is NOT performed (the roadmap
-# "validate_path symlink semantics" open question; lexical is the 2.0.0 choice). Every file tool MUST
-# route through this before touching the filesystem.
+# exact traversal cases the Rust tests assert. Symlink resolution is NOT performed, so a link inside cwd
+# is followed wherever it leads, where Rust refuses one that leads out of it (parity-notes §27; the
+# roadmap "validate_path symlink semantics" open question; lexical is the 2.0.0 choice). Every file tool
+# MUST route through this before touching the filesystem.
 #
 # Naming: bote owns bare `registry_*`/`dispatcher_*`, and daimon owns `mcp_*` (roadmap consumer
 # contract), so EVERY public symbol here is szal-prefixed: szal_result_*, szal_validate_path,
@@ -28,7 +29,8 @@
 # Usage: include "src/mcp.cyr" (after src/vendor/bote-core.cyr + lib/bayan + lib/str + lib/result).
 # Requires: src/vendor/bote-core.cyr (tool_registry_new/dispatcher_*/tool_def_new/schema_new),
 #   lib/bayan.cyr (json_v build), lib/str.cyr, lib/vec.cyr, lib/result.cyr (Ok/Err),
-#   lib/syscalls.cyr (raw getcwd), src/error.cyr is NOT needed (MCP codes are their own taxonomy).
+#   lib/syscalls.cyr (sys_getcwd), src/json.cyr. src/error.cyr is NOT needed (MCP codes
+#   are their own taxonomy).
 
 # ── McpErrorCode — structured error taxonomy (mod.rs 104-138) ───────────────
 # Permanent: Validation/NotFound/PermissionDenied. Transient (retryable): Timeout/IoError/Internal.
@@ -78,7 +80,7 @@ fn szal_result_ok(text) {
     var o = bayan_json_v_obj_new();
     bayan_json_v_obj_set(o, str_from("content"), _mcp_content(text));
     bayan_json_v_obj_set(o, str_from("isError"), bayan_json_v_bool_new(0));
-    var s = bayan_json_v_build(o);
+    var s = _szal_json_build(o);
     return s;
 }
 
@@ -93,7 +95,7 @@ fn szal_result_error(msg) {
     var o = bayan_json_v_obj_new();
     bayan_json_v_obj_set(o, str_from("content"), _mcp_content(msg));
     bayan_json_v_obj_set(o, str_from("isError"), bayan_json_v_bool_new(1));
-    var s = bayan_json_v_build(o);
+    var s = _szal_json_build(o);
     return s;
 }
 
@@ -107,7 +109,7 @@ fn szal_result_error_typed(code, msg) {
     bayan_json_v_obj_set(meta, str_from("error_code"), bayan_json_v_str_new(str_from(szal_mcp_err_name(code))));
     bayan_json_v_obj_set(meta, str_from("retryable"), bayan_json_v_bool_new(szal_mcp_err_retryable(code)));
     bayan_json_v_obj_set(o, str_from("_meta"), meta);
-    var s = bayan_json_v_build(o);
+    var s = _szal_json_build(o);
     return s;
 }
 
@@ -149,23 +151,59 @@ fn szal_args_error(args) {
     return str_data(e);
 }
 
+# 1 if the Str `s` contains a NUL byte, else 0.
+fn _mcp_has_nul(s) {
+    var d = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n) {
+        if (load8(d + i) == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 if any string in the json_v `v` — a value or a key, at any depth — contains a NUL byte, else 0.
+# The tools that start a program (szal_exec, szal_which, git, curl, getent) refuse such arguments, as
+# Rust's Command does: a program's argument ends at its first NUL, so what szal checks (`http://` +
+# `127.0.0.1<NUL>.example.com`) would not be what the program is given (`http://127.0.0.1`).
+fn _mcp_args_nul(v) {
+    if (bayan_json_v_is_str(v) == 1) { return _mcp_has_nul(bayan_json_v_str(v)); }
+    var i = 0;
+    if (bayan_json_v_is_arr(v) == 1) {
+        while (i < bayan_json_v_arr_len(v)) {
+            if (_mcp_args_nul(bayan_json_v_arr_get(v, i)) == 1) { return 1; }
+            i = i + 1;
+        }
+    }
+    if (bayan_json_v_is_obj(v) == 1) {
+        while (i < bayan_json_v_obj_len(v)) {
+            if (_mcp_has_nul(bayan_json_v_obj_key(v, i)) == 1) { return 1; }
+            if (_mcp_args_nul(bayan_json_v_obj_val(v, i)) == 1) { return 1; }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# The Validation error for arguments _mcp_args_nul refused (a cstr, as a handler returns).
+fn _mcp_args_nul_error() {
+    var e = szal_result_error_typed(SZAL_MCP_VALIDATION,
+      str_from("invalid arguments: a string contains a NUL byte, and a program's argument cannot"));
+    return str_data(e);
+}
+
 # --- szal_validate_path: the filesystem security boundary ---
 
-# Current working directory as a cstr (kernel NUL-terminates), or 0 on failure. Linux getcwd
-# (SYS_GETCWD: 79 on x86_64). agnos: always 0 — the cyrius 6.7.18 agnos peer has no getcwd (agnos
-# 1.57.18 added getcwd#113), so szal_validate_path refuses every path there, fail-closed, rather than
-# confine to a guessed root. (Through 2.3.2 this was a raw syscall(79), blk_info#79 on agnos.)
+# Current working directory as a cstr (kernel NUL-terminates), or 0 on failure. The length
+# sys_getcwd returns counts the NUL on Linux and not on agnos, so only its sign is read. An agnos
+# kernel before 1.57.18 has no working directory: 0, and szal_validate_path refuses every path there
+# rather than confine to a guessed root.
 fn _mcp_getcwd() {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
     var buf = alloc(4096);
     if (buf == 0) { return 0; }
-    var n = syscall(SYS_GETCWD, buf, 4096);
-    if (n <= 0) { return 0; }
+    if (sys_getcwd(buf, 4096) <= 0) { return 0; }
     return buf;
-    #endif
 }
 
 # Lexically normalize an absolute path Str: split on '/', drop ""/"." components, pop on ".."
@@ -206,9 +244,11 @@ fn _mcp_normalize(abs) {
 }
 
 # Validate that `path` (a Str) resolves under the current working directory. Returns Ok(normalized
-# absolute path Str) or Err(message Str). Rejects absolute paths outside cwd and `..` escapes.
-# Mirrors validate_path (mod.rs 156-193), lexically (no fs canonicalize in Cyrius).
+# absolute path Str) or Err(message Str). Rejects absolute paths outside cwd, `..` escapes, and a NUL
+# byte: the kernel reads a path up to its first NUL, so `..<NUL>` would be checked as a plain name and
+# opened as `..`. Mirrors validate_path (mod.rs 156-193), lexically (no fs canonicalize in Cyrius).
 fn szal_validate_path(path) {
+    if (_mcp_has_nul(path) == 1) { return Err(str_from("path contains a NUL byte")); }
     var cwdc = _mcp_getcwd();
     if (cwdc == 0) { return Err(str_from("failed to get cwd")); }
     var cwd = str_from(cwdc);

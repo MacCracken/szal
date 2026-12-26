@@ -33,7 +33,9 @@ jobs:
           missing=0
           for f in \
             tests/szal.tcyr \
+            tests/szal_alloc_scope.tcyr \
             tests/szal_consumer_bundle.tcyr \
+            tests/szal_json.tcyr \
             tests/agnos/szal_agnos.cyr \
             tests/agnos/szal_agnos_child.cyr \
             dist/szal-mcp.cyr \
@@ -61,8 +63,9 @@ jobs:
           # and hand it to the official installer (matches patra/sigil/agnosys).
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain matches pin
@@ -93,12 +96,10 @@ jobs:
         # Cross-kind global-symbol collision gate. This is NOT redundant with the build above:
         # Cyrius resolves fns, top-level vars/consts and enum constants in ONE flat namespace
         # (last-definition-wins), but `cyrius build --strict` is SILENT on fn-vs-var,
-        # fn-vs-enum-constant, struct-vs-struct and enum-type-vs-enum-type collisions, silent
-        # whenever the colliding values happen to match, and its value-conflict warning is
-        # hard-capped at var-table index 1024 — while szal's var_table is >2000, so over half of
-        # szal's globals sit where that warning cannot fire at all. The fn-vs-data class also
-        # MISCOMPILES (&X binds to the data symbol), and szal dispatches 54 MCP tools via fn
-        # pointers. See docs/development/state.md "Dependencies".
+        # fn-vs-enum-constant, fn-vs-struct and enum-type-vs-enum-type collisions, silent
+        # whenever the colliding values happen to match, and only warns when they differ. The
+        # fn-vs-data class also MISCOMPILES (&X binds to the data symbol), and szal dispatches 54
+        # MCP tools via fn pointers. See docs/development/state.md "Dependencies".
         #
         # Intentional intersections are allow-listed inside the script (and must still agree on
         # their value); a new collision fails the job. It also flags any name two szal files both

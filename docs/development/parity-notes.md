@@ -17,10 +17,26 @@
 retry_delay_ms`, `StepResult.duration_ms / attempts`, `WorkflowEvent.duration_ms / attempt`,
 `FlowDef.timeout_ms / version`, `FlowResult.total_duration_ms`, backoff math, etc.
 
-**Divergence:** Values in `(i64::MAX, u64::MAX]` (i.e. ≥ 2^63) wrap to negative in Cyrius and do
-not round-trip through JSON. Rust's serde handles the full unsigned range.
+**Divergence:** in a `u64` field, a JSON integer in `(i64::MAX, u64::MAX]` (i.e. ≥ 2^63) reads as
+`i64::MAX`, and is written back as that. Rust's serde keeps the full unsigned range. (Through 2.3.3 such
+a document did not parse at all; bayan 1.11.2, cyrius 6.7.19, reads the number, and szal clamps it:
+`_szal_json_int`, `src/json.cyr`.)
 
-**Why accepted:** These fields are durations-in-ms, retry counts, attempt counts, and versions. A
+In a `u32` field (a step's `max_retries`, a result's `attempts`, a flow's `version`, a tenant's
+`max_concurrent_flows`), anything above `u32::MAX` reads as `u32::MAX`, 4294967295 (`_szal_json_u32`).
+Rust's serde refuses the document, and `szal_step_create`, which casts with `as u32`, keeps the low 32 bits:
+4294967296 is 0 there.
+
+A negative number in either kind counts as an absent one: a tool's argument has its default, or is
+`missing required field`, as with Rust's `as_u64()`; a field of step / flow JSON has its default (§3), where
+serde refuses the document. Through 2.3.3 the port took it as it was.
+
+A step makes `max_retries + 1` attempts at most. At `u32::MAX` that sum is 0 in a release build of Rust, so
+the step never runs, and a panic in a debug build (read in `engine/step_exec.rs`, not run); in the port it is
+4294967296. `step_with_retries` takes any i64: a negative number makes one attempt, and the largest i64 stays
+the largest (`_step_max_attempts`, `src/engine_step_exec.cyr`).
+
+**Why accepted:** These fields are durations-in-ms, retry counts, attempt counts, versions and limits. A
 duration > `i64::MAX` ms is ~292 million years; a retry/attempt count near 2^63 is impossible. No
 realistic workflow reaches these magnitudes, so the divergence is unobservable. Introducing a fake
 `u64` only for these fields would be inconsistent with the whole codebase and the stdlib JSON
@@ -75,7 +91,9 @@ Cyrius boundary form drops sub-second digits, so a serialized timestamp does not
 
 **Why accepted:** pre-port decision (roadmap "Timestamps"): `iso8601()` second precision cannot
 round-trip sub-second, and second precision is sufficient for event ordering. See
-`src/bus.cyr:280-289`.
+`event_to_json` in `src/bus.cyr`. From cyrius 6.7.22 the stdlib can write and read what Rust writes
+(`rfc3339_fmt`, `rfc3339_parse`), so this is a choice now and no longer a limit. Changing it would mix
+two forms in stored records, and is left for a release of its own.
 
 ## 5. Condition numeric comparison as `f64`; cross-type compares are false
 
@@ -232,21 +250,18 @@ verdict (which steps pass/fail) is identical for every requirement szal can repr
 
 ---
 
-## 12. base64 decode: no error/UTF-8 signalling (`mcp_tools_encoding.cyr`, szal_base64)
+## 12. base64 decode errors (`mcp_tools_encoding.cyr`, szal_base64) — only the wording differs
 
 **What:** Rust's `szal_base64` decode path returns `McpErrorCode::Internal` for (a) invalid base64
 (`STANDARD.decode` error) and (b) decoded bytes that are not valid UTF-8 (`String::from_utf8`).
-bayan's `base64_decode` does neither — it returns a best-effort `{ptr, len}` byte buffer for any
-input and never validates UTF-8.
 
-**Divergence:** the two `MCP_INTERNAL` error branches are unreachable in the port — malformed input
-yields a (possibly garbage) success result rather than a typed error. The **encode** path and the
-**valid round-trip decode** path are byte-exact (`encode("hello world") == "aGVsbG8gd29ybGQ="` and
-back), which is what the Rust `base64_encode_decode` test exercises.
+**Status at 2.4.0:** both are errors in the port too: `base64 decode error: <reason>` and `decoded bytes
+are not valid UTF-8`, with the same code. The reason is bayan's text, not the base64 crate's.
 
-**Why accepted:** bayan is the stdlib base64 (no decode-error/validation API to thread through), and
-the only Rust test covers the valid round trip, which passes unchanged. Hardening this to reject
-malformed input is a roadmap follow-up if a consumer needs it. See `src/mcp_tools_encoding.cyr`.
+Through 2.3.3 neither branch existed. This note said that malformed input gave "a possibly garbage
+success result"; since bayan's decoder answers 0 for such input, the tool read address 0 instead and
+the process died (measured on 2.3.3 with `"!!!"`, on cyrius 6.7.18 and 6.7.24). Bytes that are not
+UTF-8 were returned as they were.
 
 ---
 
@@ -276,13 +291,13 @@ second-precision UTC (`"…Z"`) rather than Rust's sub-second `to_rfc3339()` (ti
    (linux/x86_64). A cross-target build would report the wrong values — there is no stdlib
    uname/arch helper to derive them at runtime yet. Exception from 2.3.3: an `--agnos` build reports
    `"os": "agnos"` (a compile-time `#ifdef`, as Rust's consts are compile-time) — §26.
-2. **timestamp is second-precision UTC** — the standing `chrono.iso8601` limitation (it cannot
-   render or round-trip sub-second / offset RFC3339). `unix_secs`/`unix_ms` are exact.
+2. **timestamp is second-precision UTC** (`chrono.iso8601`); the stdlib can write the sub-second form
+   since cyrius 6.7.22 (§4). `unix_secs`/`unix_ms` are exact, and from 2.4.0 all three are read from the
+   clock once, so they name the same instant.
 
 **Why accepted:** szal 2.0.0 targets linux/x86_64 (the `cyrius build … [x86_64]` target), so the
 literals are correct for every supported build; the `system_tools.rs` tests assert only that the
-`os`/`arch`/`iso8601` fields are present (not their values). Runtime os/arch detection and sub-second
-timestamps are roadmap follow-ups. See `src/mcp_tools_system.cyr`.
+`os`/`arch`/`iso8601` fields are present (not their values). See `src/mcp_tools_system.cyr`.
 
 ---
 
@@ -326,24 +341,31 @@ same `u64→i64` width family as §1, extended to the u128 here. Bases (2/8/10/1
 
 **Why accepted:** szal has no bigint dep and 64 bits covers realistic base-conversion inputs; the
 `conversion_tools.rs` tests use small values (255, 0xFF, 1010). `szal_byte_format` (f64 via
-`fmt_float_buf`, 2-decimal rounding) and `szal_duration_format` are exact. See `src/mcp_tools_conversion.cyr`.
+`fmt_float_buf`, 2-decimal rounding) takes its number as in §1. `szal_duration_format` works from the f64, as
+Rust does: the fraction goes, a negative number of seconds is `0s` (through 2.3.3 `-5s`), and from 2^63 s on it
+is `i64::MAX` (Rust: `u64::MAX`). See `src/mcp_tools_conversion.cyr`.
 
 ---
 
-## 18. math_eval non-integer formatting (`mcp_tools_math.cyr`, szal_math_eval)
+## 18. math_eval: numbers, their formatting, `%` (`mcp_tools_math.cyr`, szal_math_eval) — no longer a divergence
 
-**What:** `szal_math_eval` formats an integer-valued result as i64 (exact, matching Rust's
-`val as i64` branch). A non-integer result is formatted with `fmt_float_buf` (10 decimals) +
-trailing-zero strip, whereas Rust uses `format!("{val}")` (the shortest round-trip f64 Display).
+**What:** Rust writes an integer-valued result below 2^63 as an i64 and any other with `format!("{val}")`
+(the shortest digits that read back to the f64, never an exponent).
 
-**Divergence:** fractional results may render with slightly different precision/length than Rust
-(e.g. a repeating decimal truncates at 10 places). The integer path is exact. The recursive-descent
-evaluator itself (precedence, parens, unary minus, `+ - * / %`, div/mod-by-zero errors, the char
-allowlist that blocks injection) is faithful. `^` is in the tool *description* but Rust never
-implemented it (not in the char allowlist nor tokenizer) — the port omits it identically.
+**Status at 2.4.0: no difference known.** 100,000 random expressions (nested, with `%`, very large and very
+small numbers, and about one in five malformed) gave the same text, or an error in both, as Rust's evaluator
+compiled from `rust-old/`; the words of an error were not compared. The port writes the second kind with the stdlib's `bayan_f64_to_display`
+(cyrius 6.7.19); `tests/szal_mcp_tools_math.tcyr` compares fractions, tiny and very large results with
+what rustc prints. Through 2.3.3 it wrote ten decimals and cut the zeros at the end, which was short for
+`1/3`, and wrong at both ends of the range: `1/100000000000` read `0`, and `99999999999999999999` read
+`1.0000000000e+2`, the zeros of its exponent cut too.
 
-**Why accepted:** Cyrius has no shortest-round-trip f64 formatter; the `math_tools.rs` tests use
-integer results (5, 53), which are exact. See `src/mcp_tools_math.cyr`.
+A lone `.` is `invalid number`, as Rust's `parse::<f64>` has it, from cyrius 6.7.23 (it was 0), and so is a
+number with a second dot. Through 2.3.3 the number ended at that dot and the rest was dropped: `1.2.3+1` was
+2.2. `%` is the exact remainder (the stdlib's `f64_fmod`). Through 2.3.3 it was computed from the rounded
+quotient, so `10 % 0.1` was 0 (Rust: 0.09999999999999945) and `100000000000000000000 % 7` was 0 (Rust: 2). `^` is in
+the tool *description* but Rust never implemented it (not in the char allowlist nor tokenizer) — the port
+omits it identically.
 
 ---
 
@@ -382,65 +404,130 @@ stages". `name`/`mcp_backend`/`capabilities` were always exact.
 
 ---
 
-## 21. file_read truncates at a byte boundary (`mcp_tools_file.cyr`, szal_file_read)
+## 21. file_read looks at `max_bytes` of the file, not all of it (`mcp_tools_file.cyr`, szal_file_read)
 
-**What:** Rust's `szal_file_read` reads the whole file then truncates the *string* to `max_bytes` at
-the nearest UTF-8 char boundary ≤ max_bytes. The port reads at most `max_bytes` raw bytes
-(`file_read_all`), so a file larger than `max_bytes` may cut mid-codepoint.
+**What:** Rust's `szal_file_read` reads the whole file as UTF-8 (`read_to_string`), then truncates the
+string to `max_bytes` at the nearest char boundary ≤ `max_bytes`. The port reads `max_bytes` and four bytes
+more, to see whether a character spans the cut, into a buffer no larger than the file.
 
-**Divergence:** only when a file exceeds `max_bytes` AND the cut lands inside a multi-byte UTF-8
-sequence. Files ≤ `max_bytes` (the default is 1 MiB) are byte-identical. The security boundary
-(validate_path on every op) and all other file tools are exact.
+**Divergence:** a file with bytes that are not UTF-8 *past* `max_bytes` is refused by Rust and read by the
+port. Within `max_bytes` both refuse it (`failed to read <path>: it is not UTF-8 text`), and both cut at a
+char boundary. (Through 2.3.3 the port returned such bytes as they were, in a result that was no JSON a
+strict reader would take, and cut inside a character. It also took `max_bytes` 0 for the default; 0 gives no
+text now, as in Rust.)
 
-**Why accepted:** Cyrius reads into a fixed buffer (no read-whole-then-truncate-on-char-boundary
-primitive); the `file_tools.rs` tests use small files. `szal_file_stat`'s `modified` field is
-second-precision iso8601 (the chrono limitation, §14). stat uses `newfstatat` (syscall 262, stable on
-x86_64; raw SYS_STAT is aarch64-fragile per syscalls.cyr). See `src/mcp_tools_file.cyr`.
+**Why accepted:** reading a file of any size to return its first `max_bytes` is what the cap is there to
+avoid. `szal_file_stat`'s `modified` field is second-precision iso8601 (§14). stat goes through the
+stdlib's `sys_fstatat` and `STAT_*` offsets on Linux and `sys_stat` / `sys_lstat` on agnos. See
+`src/mcp_tools_file.cyr`.
 
 ---
 
-## 22. exec: timeout not enforced + 64 KiB output cap + stderr-after-stdout read (`mcp_tools_process.cyr`)
+## 22. exec: timeout not enforced + 64 KiB output cap + minimal environment (`mcp_tools_process.cyr`)
 
 **What:** Rust's `szal_exec` uses `tokio::process` + `tokio::time::timeout` — async spawn with a real
 timeout and concurrent stdout/stderr draining. The port forks/execs directly (no shell, PATH resolved
-manually via `getenv("PATH")` + `access(X_OK)`), captures stdout/stderr into fixed 64 KiB buffers, and
-reads them sequentially after the child exits.
+manually via `getenv("PATH")` + `access(X_OK)`) and reads both pipes side by side with `poll`.
 
 **Divergences (security posture preserved — no shell, `..`/`/` rejected, cwd validated):**
-1. **`timeout_ms` is accepted but NOT enforced** — the command runs to completion. No SIGALRM/poll
-   timer is wired, so the `McpErrorCode::Timeout` branch is unreachable. Observably identical for
-   commands that finish quickly (the only kind the tests run).
-2. **Output capped at 64 KiB per stream**; a command emitting more before exit could block (stdout
-   read to EOF, then stderr — no `select`/`poll` loop). Fine for small-output commands.
+1. **`timeout_ms` is accepted but NOT enforced** — the command runs to completion, and the
+   `McpErrorCode::Timeout` branch is unreachable. Nothing in the language stands in the way: the drain
+   loop polls, and a deadline there plus a kill would do it.
+2. **Output is kept up to 64 KiB per stream.** A stream that reaches that is closed, so a program that goes
+   on writing gets SIGPIPE, as from `| head`; one that ends by it after a cut counts as exit code 0. Rust
+   keeps all of it. (Through 2.3.3 stderr was read only after stdout had ended: a program that filled the
+   stderr pipe before it closed stdout hung the host for good.)
 3. **Minimal child env** (`["PATH=…"]` only) rather than the full inherited environment.
+4. **What the child inherits.** Rust's std gives the child the host's stdin, its blocked signals emptied
+   and SIGPIPE at its default, and opens every descriptor of its own close-on-exec. From 2.4.0 the port's
+   child has `/dev/null` as its stdin, no blocked signal, SIGPIPE at its default, and no descriptor above
+   2 — a consumer's sockets are not all close-on-exec, so the child closes them (hoosh's report,
+   [`issues/archive/2026-12-23-hoosh-an-exec-child-inherits-every-descriptor-and-the-signal-mask.md`](issues/archive/2026-12-23-hoosh-an-exec-child-inherits-every-descriptor-and-the-signal-mask.md)).
+   Through 2.3.3 it had all of the host's.
+5. **How the program ended, in a host that ignores SIGCHLD.** The kernel reaps that host's children itself, and
+   then no wait gives their status; so it is with `SA_NOCLDWAIT`, and a SIGCHLD handler may take the status
+   first. The port looks at the host's SIGCHLD before each start. Where a status can be lost, a second process
+   starts the program, waits for it and sends the status through a pipe. Should a status be lost all the same,
+   the exit code is -1. Through 2.3.3 it was 0 and `success: true`, for `false` and for a killed program too.
 
-**Why accepted:** Cyrius has no async process/timer primitive wired for this; the `process_tools.rs`
-tests use fast, small-output commands (echo/false/which) and exercise the security rejections, all of
-which pass. A `poll`-based timeout + drain loop is a roadmap follow-up. See `src/mcp_tools_process.cyr`.
+A program that could not be started is `command failed: <cmd> could not be started: <reason>`, and one a
+signal ended has exit code -1, both as in Rust but for the words.
+
+**Why accepted:** the `process_tools.rs` tests use fast, small-output commands (echo/false/which) and
+exercise the security rejections, all of which pass. See `src/mcp_tools_process.cyr`.
 
 ---
 
-## 23. net tools: getent DNS + dotted-quad-only port check + no-UTF8-validate decode (`mcp_tools_net.cyr`)
+## 23. net tools: getent DNS + dotted-quad-only port check (`mcp_tools_net.cyr`)
 
 **What:** Rust's `net_tools` uses `tokio::net` for DNS (`lookup_host`) and TCP (`TcpStream::connect`),
 and `reqwest`-free curl-via-`tokio::process` for HTTP. The port:
 
-**Divergences (the SSRF guard `is_safe_url` + the `pool()` rate-limit checks are EXACT — both ported
-faithfully and tested):**
+**Divergences:**
 1. **DNS resolution shells out to `getent ahosts <host>`** (no `getaddrinfo` wired) — addresses are
    its first-column IPs, deduped. Matches Rust's results for `localhost`/invalid (the tested cases).
 2. **`szal_port_check` connects to a dotted-quad host only** (no hostname resolution); the default
    `127.0.0.1` and explicit IPs work, a hostname yields `open:false`. The connect timeout IS enforced
    (`net_connect_nb` poll-based).
-3. **`szal_url_encode` decode does not UTF-8-validate** (the Rust `from_utf8` error branch is
-   unreachable) — encode/decode/round-trip incl. multibyte UTF-8 are byte-exact.
+3. **`szal_url_encode`** is exact. From 2.4.0 decode refuses bytes that are not UTF-8 (`decoded bytes are
+   not valid UTF-8`), as Rust's `from_utf8` branch does; through 2.3.3 it returned them.
 4. **HTTP curl exec** inherits the §22 process limits (timeout via `--max-time` rather than an async
-   guard; the success path is untested — the net tests cover the SSRF rejections).
+   guard). An answer past 64 KiB, headers included, is cut there, and its status is then read from its first
+   line (the interim one, where a server sends a 103 first); where the status that curl adds at the end is in the
+   64 KiB, or a part of it, it is not left in the body. (A body that is cut just after a line break of its own, or after one and up to three digits, loses these as well.)
+   What comes of curl's answer is otherwise Rust's from 2.4.0. Through 2.3.3 the port did not take the CR from the
+   header lines, so it never saw where they end: the body was in `headers`, and `body` was empty unless the body had
+   an empty line. A curl that failed was a success with `status_code` 0; it is `curl failed: <what
+   curl says>` now, as in Rust. A curl that fails without a word and without a status is `curl failed: exit code
+   <n>`, where Rust answers `status_code` 0. `HEAD` is asked with `-I` as well: `-X HEAD` alone, Rust's way, makes
+   curl wait for a body and fail. `-I` cannot stand beside a body, so `HEAD` with one is refused (`a HEAD request
+   cannot carry a body`), and with an empty one it is asked without. Rust sends the body; with curl 8.24 its call
+   then fails (`curl: (28)` at the timeout, or `curl: (18)` when the server closes) unless the answer has a
+   `Content-Length` of 0, or none and the server closes.
+5. **An argument with a NUL byte is refused** (`szal_http`, `szal_dns_lookup`; and every tool that takes a
+   path or runs a program). Rust's `Command` refuses it too, and so do its file calls. Through 2.3.3 the
+   port cut the text there, after it had checked the whole of it: `http://127.0.0.1\0.example.com/` passed
+   `is_safe_url`, and curl asked 127.0.0.1.
+6. **The host check is stricter than Rust's `is_safe_url`.** Rust cuts the host at the first `/` or `:` and
+   compares its text with a list. curl reads a URL in more ways than that, so with Rust, and with the port
+   through 2.3.3, `http://u@127.0.0.1/`, `http://127.1/`, `http://2130706433/`, `http://[::ffff:127.0.0.1]/` and
+   `http://127%2E0.0.1/` all reach 127.0.0.1. From 2.4.0:
+   - the host is what curl takes for it: after the `@` (the last one; curl 8.24 asks no URL with two), up to
+     `/`, `?`, `#` or the port. curl gets `-g`, so a URL is one URL;
+   - an address is compared as a number, whichever way it is written. Refused are 0/8, 10/8, 127/8, 169.254/16,
+     172.16/12, 192.168/16, ::1, ::, fe80::/10, fc00::/7, and an IPv6 address that carries one of the IPv4
+     ones (`::a.b.c.d`, `::ffff:a.b.c.d`, `64:ff9b::a.b.c.d`). Rust's list has neither the rest of 127/8 nor
+     link-local addresses, and its `::1` never matches, because the host is cut at the first `:`. Other ranges the internet does not carry, 100.64/10 among them, are not
+     refused;
+   - `localhost.` and `*.localhost` are localhost;
+   - a URL without a valid host is a `validation` error: an empty one (`http:///x`), a `%`, a letter outside
+     ASCII (write such a name in its `xn--` form), a name whose last part is a number.
+
+   The check was compared with curl 8.24's own reading of the host on 40,000 random URLs: none whose host curl
+   takes for an address of those ranges was let through. **A name is not looked up.** One that leads to a private
+   address is asked, as in Rust:
+   [`issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md`](issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md).
+   The rate limiter's key is that host in lower case; Rust's is all that stands before the first `/`, so another
+   port or user part has an allowance of its own there.
+7. **A body that starts with `@` is sent as it is** (`--data-raw`). Rust passes it with `-d`, as the port did
+   through 2.3.3, and curl then sends the file of that name: any file the host may read, not only one in the
+   working directory.
+8. **A header name and a method have to be HTTP tokens** (RFC 9110: ASCII letters, digits and ``!#$%&'*+-.^_`|~``).
+   Rust hands on any, as the port did through 2.3.3. curl reads `-H "@name: value"` as a file of header lines,
+   `name: value` being its path, and sends those that look like a header. It writes the method into the request as
+   it is, so one with a line break is a whole request before the one that was asked for. Now they are `invalid
+   header name: '<name>'` and `invalid method: '<method>'`, both `validation` errors. A line break in a header
+   keeps Rust's error.
+9. **A hostname that starts with `-` is not looked up**, because `getent` takes it for an option: `--help` gave the
+   words of its help as addresses, and `-i` the address 127.0.0.1. It is `DNS lookup failed for <hostname>`, as
+   Rust's resolver has it. `szal_which` had the same fault, in Rust too (`which --version` succeeds where `which` is
+   GNU's, so `found` was true): the name comes after a `--` from 2.4.0.
 
 **Why accepted:** Cyrius has no async DNS/TCP/HTTP client wired; `getent`/`curl` + `net_connect_nb`
-cover the tested behavior, and the security-critical pieces (`is_safe_url`, rate limits, http(s)-only,
-CR/LF header rejection) are exact. The `net_tools.rs` tests (SSRF blocks, dns localhost/invalid, port
-closed/invalid, url encode/decode/round-trip/UTF-8) all pass. See `src/mcp_tools_net.cyr`.
+cover the tested behavior. The `pool()` limits, http(s)-only and the CR/LF header rejection are Rust's; the host
+check, the body, the header names and the method go past Rust because Rust's let a caller reach what they are
+there to keep from it. The `net_tools.rs` tests (SSRF blocks, dns localhost/invalid, port closed/invalid, url
+encode/decode/round-trip/UTF-8) all pass. See `src/mcp_tools_net.cyr`.
 
 ---
 
@@ -459,24 +546,25 @@ test-invisible, and do not change any validation verdict or security check — t
    bare `"invalid JSON"`. Even if bayan's `_json_err_msg` were appended it would NOT match Rust's
    text (different parsers → different wording), so the detail is intentionally dropped. (Cf. §15,
    which already records that json_validate reports a byte position, not serde's line/column.)
-3. **`szal_exec` signal-killed exit code** (`mcp_tools_process.cyr`): Rust's `status.code()` returns
-   `None` for a signal-terminated child → `-1`; the port computes `(status >> 8) & 0xFF` (= 0 for a
-   signal kill, no `WIFEXITED` check). Unreachable for the PATH-resolved, fast, well-behaved commands
-   the tool runs in practice (and tested).
+3. ~~**`szal_exec` signal-killed exit code**~~ — repaired at 2.4.0: a program that a signal ended has
+   exit code `-1` and `success: false`, as Rust's `status.code()` gives. Through 2.3.3 it was 0 and
+   `success: true` (`(status >> 8) & 0xFF` with no check how the child ended).
 
 **Why accepted:** none affect a tested assertion, a validation outcome, or a security boundary; the
-divergent text is the wording of a foreign parser/OS error or an unreachable process state. The audit
-found **zero security gaps** (SSRF blocklist, no-shell exec, `..`/`/` rejection, `validate_git_ref`,
-CR/LF header rejection, validate_path-on-every-file-op all confirmed exact) and **zero correctness
+divergent text is the wording of a foreign parser/OS error. The audit
+found **zero security gaps** against Rust (SSRF blocklist, no-shell exec, `..`/`/` rejection, `validate_git_ref`,
+CR/LF header rejection, validate_path-on-every-file-op all confirmed exact; it passed over what
+validate_path does with a symlink, which is not Rust's: §27, and over what gets past the blocklist in Rust and
+port alike: §23) and **zero correctness
 bugs** (the one flagged `file_stat` "readonly" item was a false positive — `0x92` = `0o222` is exactly
 Rust's `mode & 0o222 == 0`).
 
-## 25. JSON with a duplicate object key or a malformed number (stdlib bayan 1.11.1, cyrius 6.7.18)
+## 25. JSON with a duplicate object key or a malformed number (stdlib bayan, from cyrius 6.7.18)
 
 **What:** szal parses every JSON document with the stdlib's bayan: MCP tool arguments, the JSON a
 tool is handed to inspect (`szal_json_validate` / `_path` / `_diff`), and step / flow / record JSON.
 From bayan 1.11.1 (szal 2.3.1, cyrius 6.7.18) a document with a **duplicate object key** or a
-**malformed number** (`01`, no digits, an integer past i64) does not parse. Before it, bayan answered
+**malformed number** (`01`, no digits; then also an integer past i64) does not parse. Before it, bayan answered
 the FIRST of two duplicate keys and accepted `01`. A tool whose ARGUMENTS bayan refuses returns
 `invalid arguments: <reason> at byte <n>` (`szal_args_parse` / `szal_args_error`, 2.3.1, ADR 0003).
 From **bote 3.8.6** (vendored at szal 2.3.2) the dispatcher itself refuses a request that names a key
@@ -485,7 +573,7 @@ handler runs; through bote 3.8.5 it read the FIRST and handed the handler both.
 
 **Rust:** `serde_json::from_str::<Value>` (and the `Value` a Rust tool receives its arguments as)
 accepts a duplicate key and keeps the LAST value, reads an integer past u64 as an `f64`, and rejects
-`01` ("invalid number"); a serde-derived struct (`StepDef`, `FlowDef`, …) rejects a duplicate field.
+`01` ("invalid number") and `1e400` ("number out of range"); a serde-derived struct (`StepDef`, `FlowDef`, …) rejects a duplicate field.
 
 | input | Rust | szal ≤ 2.3.0 | szal 2.3.2 (bote 3.8.9) |
 |---|---|---|---|
@@ -502,30 +590,52 @@ fixed; on 6.7.9 bayan still accepted duplicates and answered the first. Measured
 3.8.4's and 3.8.9's dispatchers and the handlers directly; Rust from `serde_json`'s documented
 behaviour, oracle read only.)
 
-**Net:** szal gives Rust's answer for malformed numbers and for step / flow JSON, and refuses —
-explicitly — what Rust serves: arguments, or documents a tool inspects, that repeat a key or carry an
-integer past i64. Through bote 3.8.6+ szal and bote now agree: a repeated key never reaches a handler.
+**From szal 2.4.0 (bayan 1.11.7, bote 3.9.0, cyrius 6.7.24)** the same numbers parse as in Rust, and a
+repeated key is what is left. Measured on both versions, through the handlers:
+
+| input | Rust | szal 2.3.3 | szal 2.4.0 |
+|---|---|---|---|
+| `szal_uuid` with `"zz":99999999999999999999999` beside `"count":2` | 2 UUIDs | `invalid arguments: integer is out of range for i64…` | 2 UUIDs |
+| `szal_template_render` of `[{{a}}]` with `a` = 18446744073709551615 | `[18446744073709551615]` | the same refusal | `[18446744073709551615]` |
+| `szal_json_validate` of `18446744073709551616` | `valid: true` | `valid: false` | `valid: true` |
+| `szal_step_create` with `"timeout_ms":18446744073709551615` | that number (`u64::MAX`) | the same refusal | 9223372036854775807 (§1) |
+| `szal_step_create` with `"max_retries":4294967296` | 0 (`as u32`) | 4294967296 | 4294967295 (§1) |
+| `szal_step_create` with `"timeout_ms":-1` | 30000, the default | -1, and the step times out at once | 30000 |
+| `szal_step_create` with `"timeout_ms":1e400`, or any other argument written so | refused | the default, success | `invalid arguments: number out of range at byte <n>` |
+| `szal_json_validate` of a string with a raw tab or another byte below 0x20 in it; the same in arguments | refused | `valid: true`; read as it is | `valid: false`, `"control character in string"`; `invalid arguments: …` |
+| a document whose string holds bytes that are not UTF-8 | cannot arise (`String`) | read as it is | refused; in step / flow / record JSON that szal reads back, each bad sequence reads as U+FFFD |
+
+The JSON szal writes is UTF-8 throughout from 2.4.0 (tool results, step / flow / record / tenant JSON, a
+stream's `data` line, an event's JSON): a program's output, a file's name or a step's error may hold any
+byte, and such a sequence is written as U+FFFD, as Rust's `String::from_utf8_lossy` does
+(`_szal_json_build` and `_szal_utf8_lossy`, `src/json.cyr`). A float past 2^53 is the same number in other digits: bayan writes
+`18446744073709552000.0`, serde_json `1.8446744073709552e19`.
+
+**Net:** which JSON szal reads is Rust's choice but for a repeated key: arguments, or documents a tool
+inspects, that repeat one are refused — explicitly — where Rust serves them. What a number then means in a field of szal's own
+is Rust's within the field's range; past i64, past u32 and below 0 see §1, and for step / flow JSON §3.
+Through bote 3.8.6+ szal and bote agree: a repeated key never reaches a handler.
 
 **Why accepted (2.3.1, re-confirmed 2.3.2):** the refusal is the stdlib's, made deliberately upstream on
 a security ground, and since bote 3.8.6 the dispatcher refuses repeated keys too — the whole stack
 reads a request one way. Taking the last value would have acted on one bote's schema check never saw
 (`{"count":3,"count":"x"}`: bote ≤ 3.8.5 checked `3`). The inputs are non-conforming JSON (RFC 8259:
-object names SHOULD be unique) or exceed what a handler holds. Restoring Rust's reading would mean a
+object names SHOULD be unique). Restoring Rust's reading would mean a
 JSON parser of szal's own. Decision and alternatives:
 [ADR 0003](../adr/0003-refuse-json-the-stdlib-refuses.md). bote's issue, fixed at 3.8.6, is archived
 in bote's repo (`bote/docs/development/issues/archive/2026-11-03-request-duplicate-keys-read-first-wins.md`);
 szal's tracking note:
 [`issues/archive/2026-11-03-bote-request-reader-first-wins-duplicate-keys.md`](issues/archive/2026-11-03-bote-request-reader-first-wins-duplicate-keys.md).
 
-## 26. The agnos target: the MCP bundle built with `--agnos` (szal 2.3.3)
+## 26. The agnos target: the MCP bundle built with `--agnos` (szal 2.3.3, path tools 2.4.0)
 
 **What:** Rust's szal has no agnos target; the oracle says nothing about one. From 2.3.3
 `dist/szal-mcp.cyr` compiles for agnos (`CYRIUS_TARGET_AGNOS`), because hoosh serves its tools there.
 Through 2.3.2 it did not: `szal_exec`'s child setup is Linux's (`dup2`, `execve`, a 3-argument
 `waitpid`). The rule for the agnos code is Rust's behaviour where agnos can give it. Where it cannot,
 the tool fails closed with a stated reason. A Linux syscall number never reaches the agnos kernel.
-Linux x86_64 behaviour is unchanged. Each raw number the bundle used now goes through the stdlib's
-name for it, and on x86_64 that name has the same number: `sys_getpid` 39, `SYS_GETCWD` 79,
+Linux x86_64 behaviour did not change with it. Each raw number the bundle used now goes through the stdlib's
+name for it, and on x86_64 that name has the same number: `sys_getpid` 39, `sys_getcwd` 79,
 `sys_access` 21, `sys_chdir` 80, `sys_fstatat` 262.
 
 **On agnos:**
@@ -540,28 +650,69 @@ name for it, and on x86_64 that name has the same number: `sys_getpid` 39, `SYS_
    - The child's environment is `PATH=<$PATH>` alone, as on Linux. When PATH is unset it is the
      kernel's default one, since agnos cannot say "no environment".
    - A death by signal (or no status to reap) is `exit_code: -1, success: false`, which is Rust's
-     answer. The Linux path's §24.3 edge (0) does not apply.
+     answer.
+   - Its fd 0 is a pipe that nobody can write to, so it reads EOF and does not take keys from the host
+     (2.4.0; through 2.3.3 it had the host's).
    - The kernel's limits refuse a spawn and never truncate: 16 argv entries, 1,024 bytes of argv, and
      1,024 bytes of environment. szal reports the refusal as `command failed: <cmd> could not be
      started: <reason>`.
-   - A `cwd` is refused. The cyrius 6.7.18 agnos peer has no chdir, so the program is never run
-     elsewhere.
+   - A `cwd` works from 2.4.0. A child inherits its creator's working directory, so szal enters `cwd`,
+     spawns, and goes back; if it could not go back it does not go in. (Through 2.3.3 a `cwd` was
+     refused: the cyrius agnos peer had no chdir until 6.7.22.)
 2. **`szal_which`** looks the name up as `szal_exec` would, because agnos ships no `which`. A path
    form is never found, so it cannot probe for files outside PATH.
 3. **`szal_system_info`** reports `"os": "agnos"`, compile-time like Rust's `consts::OS`, and
    `cpus: 0`, Rust's own "unknown". sched_getaffinity is Linux's #204, which is no agnos call.
-4. **Every tool that takes a path is refused** (PermissionDenied / IoError): the file tools,
-   `szal_sha256` and word count given a file, `szal_cwd`, `szal_exec` with a `cwd`, and the git tools
-   with a `path`. `szal_validate_path` confines a path to the working directory, and the cyrius 6.7.18
-   agnos peer has no getcwd (agnos 1.57.18 added `getcwd#113`; the stdlib does not wrap it yet).
-   szal will not guess a root to confine to: `/` would confine nothing. Through 2.3.2 this was a raw
-   `syscall(79)`, `blk_info#79` on agnos.
+4. **The path tools work from 2.4.0**, on an agnos 1.57.18 or later (`getcwd#113`, `chdir#112`; the
+   stdlib names them since cyrius 6.7.22): the file tools, `szal_sha256` and word count given a file,
+   `szal_cwd`, `szal_exec` with a `cwd`, and the git tools with a `path`, where there is a `git` to run.
+   A file's path and a `cwd` are confined to the directory the program runs in, as on Linux; a git tool's
+   `path` is not, as in Rust. Through 2.3.3 all of them were refused there.
+   - **For a program that runs in `/` a file's path and a `cwd` are still refused**, on Linux as on agnos:
+     `szal_validate_path` takes only the working directory itself and what starts with it and a `/`,
+     which for `/` is `//`. Rust's `starts_with` compares components and lets everything through. szal
+     keeps the refusal: `/` confines nothing, and agnos starts its services there.
+   - On an older kernel there is no working directory to ask for, and they are refused as before.
 
 **Why accepted:** a new target, not a departure from Rust on one Rust had. Every agnos answer is
-either Rust's or a refusal. Each remaining gap (path tools, `cwd`) closes when the cyrius agnos peer
-gains getcwd / chdir wrappers: use them then and drop the refusals. Verified on agnos 1.57.19 under
+either Rust's or a refusal. Verified on agnos 1.57.19 (2.3.3) and 1.58.2 (2.4.0) under
 QEMU by `scripts/agnos-smoke.sh` (`tests/agnos/szal_agnos.cyr`). CI compiles the bundle for agnos.
 The issue: [`issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md`](issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md).
+
+## 27. Paths: a symlink is followed wherever it leads (`mcp.cyr`, szal_validate_path)
+
+**What:** Rust's `validate_path` canonicalizes the path (`tokio::fs::canonicalize`), so symlinks and `..`
+are resolved on the disk before the result is compared with the working directory. szal resolves `.` and
+`..` in the text only, and never reads a link. This holds for all that goes through
+`szal_validate_path`: `szal_file_read`, `szal_file_write`, `szal_dir_list`, `szal_file_stat`,
+`szal_path_exists`, the `file` of `szal_sha256` and `szal_wc`, and the `cwd` of `szal_exec`.
+
+**Divergence, security-relevant:** a symlink inside the working directory that leads out of it is followed,
+where Rust refuses with `path '<path>' is outside working directory`. szal's column is measured, at 2.4.0,
+in a directory with the links `f -> ../outside/secret.txt` and `dir -> ../outside`; Rust's is read from
+its source:
+
+| call | Rust | szal |
+|---|---|---|
+| `szal_file_read` / `szal_sha256` / `szal_wc` of `f` | refused | reads the file outside |
+| `szal_file_write` to `dir/new.txt` | refused | writes the file outside |
+| `szal_dir_list` of `dir`, `szal_file_stat` of `dir/secret.txt` | refused | answers for what is outside |
+| `szal_exec` with `"cwd":"dir"` | refused | runs in the directory outside |
+
+A recursive `szal_dir_list` does not enter a link it comes across, in either.
+
+**Smaller ones, from the same cause:**
+- The path in an answer is the one that was given, made absolute, not the link's target. So
+  `szal_file_stat` of a link says `"type": "symlink"`, where Rust describes what the link leads to.
+- `dir/..` is the directory that holds the link. In Rust it is the parent of the link's target.
+- A path whose parent directory does not exist passes, and the tool then fails or answers by itself:
+  `szal_file_read` with `failed to read <path>` (`io_error`), `szal_path_exists` with `"exists": false`.
+  Rust refuses both (`failed to resolve parent path: …`, `permission_denied`).
+
+**Why it is so:** Cyrius's stdlib has no canonicalize, and the lexical check was chosen for 2.0.0. It
+stops a path that names a place outside; it does not stop a link somebody has put inside, and `szal_exec`
+can put one there. Whether to resolve links (a walk over the components with `sys_readlink`) is an open
+decision in the [roadmap](roadmap.md) ("`validate_path` symlink semantics").
 
 ---
 
@@ -627,7 +778,9 @@ The issue: [`issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md`](is
   mcp/tools/*.rs`, 5 read-only adversarial auditors, oracle guarded + re-verified pristine):
   **SECURITY CLEAN across the board** — the SSRF blocklist (`is_safe_url`), no-shell fork/exec +
   `..`/`/` command rejection, `validate_git_ref` leading-`-` rejection, CR/LF header-injection
-  rejection, and validate_path-on-every-file-op were all confirmed byte/branch-exact vs Rust. **0
+  rejection, and validate_path-on-every-file-op were all confirmed byte/branch-exact vs Rust (not so
+  for symlinks: §27, written down at 2.4.0). Exact was not safe: the blocklist could be passed in Rust and port
+  alike, and is stricter than Rust's since 2.4.0 (§23). **0
   correctness bugs**: the one flagged `file_stat` "readonly" item was a **false positive** (auditor
   misread Rust std — `readonly()` masks `0o222`, exactly the port's `0x92`). **3 minor, test-invisible
   error-detail/edge divergences** triaged to §24 (base_convert `: {e}` suffix omitted; `invalid JSON`

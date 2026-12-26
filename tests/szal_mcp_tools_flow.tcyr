@@ -24,6 +24,7 @@ include "lib/bayan.cyr"
 include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/uuid.cyr"
 include "src/step.cyr"
@@ -223,4 +224,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

@@ -25,6 +25,7 @@ include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "lib/math.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_math.cyr"
 
@@ -71,6 +72,38 @@ fn t_div() { return _eval_eq("{\"expression\": \"10 / 2\"}", "5", "10 / 2 = 5");
 # Modulo.
 fn t_mod() { return _eval_eq("{\"expression\": \"10 % 3\"}", "1", "10 % 3 = 1"); }
 
+# The remainder is exact, with the sign of the left side, as Rust's `%` (the wanted texts are rustc's).
+# Through 2.3.3 it came from the rounded quotient: 10 % 0.1 was 0.
+fn t_mod_exact() {
+    _eval_eq("{\"expression\": \"10 % 0.1\"}", "0.09999999999999945", "10 % 0.1");
+    _eval_eq("{\"expression\": \"-7.5 % 2\"}", "-1.5", "-7.5 % 2");
+    _eval_eq("{\"expression\": \"7.5 % -2\"}", "1.5", "7.5 % -2");
+    return _eval_eq("{\"expression\": \"100000000000000000000 % 7\"}", "2", "10^20 % 7");
+}
+
+# Fractions carry the digits Rust's `{}` prints for the same f64 (the wanted texts are rustc's).
+fn t_fractions() {
+    _eval_eq("{\"expression\": \"5 / 2\"}", "2.5", "5 / 2");
+    _eval_eq("{\"expression\": \"-1 / 3\"}", "-0.3333333333333333", "-1 / 3");
+    _eval_eq("{\"expression\": \"0.1 + 0.2\"}", "0.30000000000000004", "0.1 + 0.2");
+    _eval_eq("{\"expression\": \"1 / 100000000000\"}", "0.00000000001", "1e-11 is not 0");
+    return _eval_eq("{\"expression\": \"1 / 3000000000000000\"}", "0.0000000000000003333333333333333",
+      "no exponent below 1");
+}
+
+# So do whole results past i64, and one that overflows.
+fn t_large() {
+    _eval_eq("{\"expression\": \"9223372036854774784\"}", "9223372036854774784", "the largest f64 below 2^63");
+    _eval_eq("{\"expression\": \"9223372036854775807\"}", "9223372036854776000", "2^63 is past i64");
+    _eval_eq("{\"expression\": \"99999999999999999999\"}", "100000000000000000000", "1e20 is not 1e+2");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"expression\": \"1");
+    var i = 0;
+    while (i < 400) { str_builder_add_cstr(sb, "0"); i = i + 1; }
+    str_builder_add_cstr(sb, "\"}");
+    return _eval_eq(str_cstr(str_builder_build(sb)), "inf", "1e400");
+}
+
 # --- errors ---
 
 # Injection-style input is rejected at char validation. (math_tools.rs 256-260)
@@ -95,6 +128,32 @@ fn t_unbalanced() {
     var r = _call(&_math_eval_handler, "{\"expression\": \"(2 + 3\"}");
     assert(str_contains(r, str_from("\"isError\":true")), "unbalanced parens rejected");
     assert(str_contains(r, str_from("missing closing parenthesis")), "paren message");
+    return 0;
+}
+
+# A lone dot is no number, as for Rust's parse::<f64>. (Before cyrius 6.7.23 f64_parse_ok read it as 0.)
+fn t_lone_dot() {
+    var r = _call(&_math_eval_handler, "{\"expression\": \".\"}");
+    assert(str_contains(r, str_from("\"isError\":true")), "a lone dot is refused");
+    assert(str_contains(r, str_from("invalid number")), "invalid number message");
+    return 0;
+}
+
+# A second dot makes a number none, as for Rust's parse::<f64>. Through 2.3.3 the number ended there and
+# the rest was dropped: 1.2.3+1 was 2.2.
+fn _not_a_number(args, name) {
+    var r = _call(&_math_eval_handler, args);
+    assert(str_contains(r, str_from("\"isError\":true")), name);
+    assert(str_contains(r, str_from("invalid number")), name);
+    return 0;
+}
+fn t_two_dots() {
+    _not_a_number("{\"expression\": \"1.2.3+1\"}", "1.2.3+1");
+    _not_a_number("{\"expression\": \"192.168.1.1\"}", "192.168.1.1");
+    _not_a_number("{\"expression\": \"2*-1.5.\"}", "2*-1.5.");
+    _not_a_number("{\"expression\": \"1..\"}", "1..");
+    _not_a_number("{\"expression\": \"..5\"}", "..5");
+    _eval_eq("{\"expression\": \"1.+.5\"}", "1.5", "a dot at either end of a number is one dot");
     return 0;
 }
 
@@ -127,11 +186,16 @@ fn main() {
     t_unary();
     t_div();
     t_mod();
+    t_mod_exact();
+    t_fractions();
+    t_large();
 
     test_group("errors");
     t_injection();
     t_div_zero();
     t_unbalanced();
+    t_lone_dot();
+    t_two_dots();
     t_missing();
 
     test_group("registration");
@@ -142,4 +206,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

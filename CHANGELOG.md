@@ -7,6 +7,161 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] — 2026-12-24
+
+cyrius 6.7.18 → **6.7.24**, majra 2.13.0 → **2.13.1**, bote-core 3.8.15 → **3.9.0**, ai-hwaccel 2.5.6 →
+**2.5.7**. hoosh's report about `szal_exec` is fixed, and with it what else was wrong in the way szal starts
+a program. A consumer should take this release: with 2.3.3, one `szal_base64` call with malformed input ends
+the process that hosts the tools. The path tools and `cwd` work on agnos. A minor version, because answers
+change: no public function is added, removed or given other parameters.
+
+**2,200 assertions across 49 test files** (2.3.3: 1,566 across 47), 5 fuzz harnesses (355,310 properties; 980
+fewer than 2.3.3, because 245 of the damaged documents they make do not parse any more) and 15 benchmarks, 0
+failures. The agnos smoke passes 46 gates on agnos 1.58.2 (it was 27). Every defect below but the last was seen
+on 2.3.3 first. No benchmark is slower than 2.3.3 on cyrius 6.7.18 (alternating runs of both); writing and reading
+steps and flows as JSON takes 24 to 58% less time. `rust-old/` untouched.
+
+### Security
+- **A program that `szal_exec` starts no longer holds what its host has open** (hoosh's report). It had every
+  descriptor of the host, a server's listener and its clients' sockets among them, the host's stdin, its
+  blocked signals and its ignored SIGPIPE. Now it has an empty stdin, the two capture pipes, no blocked
+  signal and SIGPIPE at its default. The git tools, `szal_http`, `szal_dns_lookup` and `szal_which` start
+  their programs the same way.
+- **A NUL byte in an argument is refused** by every tool that starts a program or takes a path. szal checked
+  the whole text, and the kernel then read it up to the NUL:
+  - `szal_http {"url":"http://127.0.0.1\u0000.example.com:18099/"}` passed the check for private addresses,
+    and curl asked 127.0.0.1;
+  - `szal_file_stat {"path":"..\u0000"}` answered for the directory above the working directory, and
+    `szal_exec {"command":"pwd","cwd":"..\u0000"}` ran in it.
+- **`szal_http`'s check for private addresses could be passed by writing the address another way**, in Rust's szal
+  as in the port. `http://u@127.0.0.1/`, `http://127.1/`, `http://2130706433/`, `http://[::ffff:127.0.0.1]/` and
+  `http://127%2E0.0.1/` all reached the host's own machine. The host is read as curl reads it now, and an address
+  is compared as a number. Refused as well, for the first time: the rest of 127/8 and 0/8, link-local addresses,
+  IPv6 loopback, link-local and private ones, `localhost.` and `*.localhost`. A URL without a valid host is a
+  `validation` error. parity-notes §23 has the list.
+- **`szal_http` sent a file when the body, or the name of a header, began with `@`.** curl's `-d @/etc/passwd`
+  means the file, so a caller could have any file that the host may read posted to a server of its choice. The body
+  is sent as it is now. `-H @<file>` sends the file's lines as headers, those that look like one; the file's path
+  had to have `: ` in it, because szal puts that between name and value. A header name that is no HTTP token is
+  `invalid header name: '<name>'` now.
+- **A `method` with a line break was a request of its own**: curl writes the method as it is, so
+  `"GET /b HTTP/1.1\r\nHost: other\r\n\r\nGET"` sent two requests, the first with a `Host` of the caller's choice.
+  A method that is no HTTP token is `invalid method: '<method>'` now. Both holes are in Rust's szal too.
+- **`szal_dns_lookup` and `szal_which` handed on a name that starts with `-`**, and `getent` and `which` took it for
+  an option. With `--help` the words of getent's help were the `addresses`, with `-i` 127.0.0.1 was the address of
+  that name, and `szal_which` with `--version` was `found: true` where `which` is GNU's. Such a hostname is `DNS
+  lookup failed for <hostname>` now, as in Rust, and `szal_which` looks for a program of that name.
+- **Not changed: a name that leads to a private address is asked**, as in Rust. That check would also stop a host
+  from asking its own services by name, so it is an open decision:
+  `docs/development/issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md`.
+
+### Fixed
+- **`szal_base64` ended the process** on input to decode that is not base64 (`"!!!"`, `"YQ"`). bayan's decoder
+  answers 0 there, and the tool read through it. It is `base64 decode error: <reason>` now, and bytes that are
+  not UTF-8 are `decoded bytes are not valid UTF-8`: Rust's two errors.
+- **`szal_exec` could hang its host for good.** It read stderr only after stdout had ended, so a program that
+  filled the stderr pipe before it closed stdout waited for szal, and szal for it. Both are read side by side
+  now, up to 64 KiB each. A stream that reaches that is closed, and a program that ends by it counts as exit
+  code 0.
+- **A program that a signal ended was reported as a success** (`exit_code` 0). It is -1 now, as in Rust.
+- **A `cwd` that cannot be entered was ignored**, and the program ran in the host's own directory. It is
+  `command failed: <cmd> could not be started: its working directory cannot be entered (errno <n>)`.
+- **An interrupted wait gave a wrong exit code.** Under a 100 µs timer signal, 40 of 40 runs did.
+- **`szal_math_eval` printed very small and very large results wrong**: `1/100000000000` was `0`, and
+  `99999999999999999999` was `1.0000000000e+2`. Every result now has the digits Rust prints, so `1/3` is
+  `0.3333333333333333` and no longer `0.3333333333`.
+- **Text that is not UTF-8** made JSON that a strict reader refuses: a program's output, a file's name, a step's
+  error. The JSON szal writes, an event's included, is UTF-8 throughout now, with U+FFFD for each sequence that is
+  not, as Rust's `from_utf8_lossy` has it. `szal_file_read` and `szal_url_encode` refuse such bytes, as Rust does, and
+  `szal_file_read` no longer cuts a file inside a character.
+- **`szal_http` put the body into `headers`**, and `body` was empty or began after the body's first empty line. It
+  took the headers to end at an empty line, and curl's end in CR LF. The header lines have no CR now. An answer past
+  64 KiB is still cut, but its `status_code` is the one on its first line; it was the number that the last line kept
+  began with. Where the server sends an interim answer first (103), that is the interim status.
+- **`szal_http` reported a curl that failed as a success** with `status_code` 0: a refused connection, an unknown
+  name, a timeout. It is `curl failed: <what curl says>` now, with `io_error`, as in Rust. Where curl says nothing
+  and there is no status, it is `curl failed: exit code <n>`.
+- **In a host that ignores SIGCHLD, every program was a success** (`exit_code` 0): `false`, and one that a signal
+  ended, too. The kernel reaps such a host's children, and nothing was left to ask. Every tool
+  that starts a program sees how it ended there now, and so in a host with a SIGCHLD handler that takes every child. A status that
+  is lost all the same is -1.
+- **A step with a very large `max_retries` never ran.** At 9223372036854775807 the number of attempts wrapped below
+  zero, and the step failed with -9223372036854775808 attempts. `max_retries` -1 gave no attempt either. A step runs
+  once at least now. A `timeout_ms` just below the largest i64 wrapped too, and the step failed at once.
+- **`szal_math_eval` dropped what followed a second dot**: `1.2.3+1` was 2.2 and `192.168.1.1` was 192.168. It is
+  `invalid number` now, as in Rust.
+- **`szal_math_eval`'s `%` was wrong for some numbers**: `10 % 0.1` and `100000000000000000000 % 7` were 0. They are
+  `0.09999999999999945` and 2 now, as in Rust.
+- **`szal_file_read` with a very large `max_bytes` failed.** It allocated that many bytes, whatever the file's
+  size: `1000000000000` was `failed to read` for a file of six. It allocates no more than the file holds now.
+- **`szal_dir_list` answered `[]` for a directory that cannot be listed**: one that does not exist, a file, one
+  without read permission. It is `failed to list <path>` now, with `io_error`, as in Rust.
+- **What szal keeps for good survives a caller's arena.** Under cyrius 6.7.19's `alloc_push`, the rate limiters,
+  the tenant registry and the storage vtables made on the first call went back with the caller's arena, and
+  the next call read freed memory (SIGSEGV). One case stays: a rate limiter first used with all 16 scopes open,
+  where `alloc_push` refuses one more. It goes with the innermost, and a later call can wait on its lock for good.
+- **A failed migration check ended only the calling thread.** It ends the process with status 1 now, and no
+  longer by Linux's syscall numbers.
+- **`szal_file_stat` and `szal_dir_list` read the wrong fields on aarch64.** They use the stdlib's offsets for
+  the target.
+- `szal_timestamp` reads the clock once, so its three values name the same instant.
+
+### Changed
+- **agnos: the tools that take a path work**, and so do `szal_cwd` and `szal_exec`'s `cwd`, on an agnos 1.57.18
+  or later. Through 2.3.3 each was refused, because the stdlib had no getcwd there. They stay refused in a
+  program that runs in `/`, on Linux as on agnos. An agnos program's stdin is at its end and no longer the
+  host's keyboard. parity-notes §26.
+- **A large number no longer refuses a JSON document** (bayan 1.11.7), as in Rust:
+  `{"count":2,"zz":99999999999999999999999}` gives two UUIDs. `1e400` is refused, where 2.3.3 took it for an absent
+  field. A string that is not UTF-8, or that holds a control character as it is (a tab, a newline) and not escaped,
+  refuses the document; so `szal_json_validate` says `valid: false` for it. parity-notes §25 has the table.
+- **What a number means in a field of szal's own.** In a 64-bit field one past i64 reads as the largest i64. In a
+  32-bit one (`max_retries`, `attempts`, `version`, `max_concurrent_flows`) anything past 4294967295 reads as
+  4294967295; Rust refuses such step and flow JSON. A negative number counts as an absent one, where 2.3.3 took it:
+  `"timeout_ms":-1` made a step that timed out at once, and has the default now. `"max_bytes":0` gives no text and
+  no longer the default 1 MiB. parity-notes §1.
+- `szal_duration_format` gives `0s` for a negative number of seconds, as Rust does (it was `-5s` for -5).
+- **`szal_http` with `HEAD`** asks curl for the headers only. 2.3.3 waited for a body until the server closed the
+  connection or the time ran out. curl has no way to send a body with it and not wait, so `HEAD` with a `body` is
+  `a HEAD request cannot carry a body`, a `validation` error; an empty `body` is left out. Rust's szal sends it, and
+  curl then waits for a body, and mostly fails.
+- `szal_math_eval` refuses a lone `.`, as Rust does (cyrius 6.7.23; it was 0).
+- **The bundle needs cyrius 6.7.22 or newer** (it compiled from 6.6.13), and one more stdlib leaf in scope,
+  `freelist`.
+- **README.md describes the Cyrius port.** It was still the Rust crate's, and named that crate's license; szal
+  is GPL-3.0-only since 2.0.0, as `LICENSE` and `cyrius.cyml` say.
+- **Written down, not changed: a symlink inside the working directory is followed out of it**, for reading and
+  for writing, by every tool that checks a path against it. Rust refuses that. It has been so since 2.0.0, and only
+  a comment in the source and an open question in the roadmap said it. parity-notes §27.
+- **`scripts/consumer-check.sh` checks a consumer that vendors the bundle already.** It counted that copy as a
+  second definition of every name. Against hoosh 3.0.2 it passes: `tools/list` = 55, and the bundle adds no
+  duplicate warning.
+- **CI and the release workflow download cyrius's installer, then run it.** In `curl … | sh` a failed download
+  was an empty script, which succeeds.
+- **Two test suites could not fail.** `szal_engine_step_exec` and `szal_engine_parallel` printed a failed assertion
+  and ended with status 0, so CI took them for passed. They ended with exit(2), which stops the calling thread only,
+  and a worker of a step that had timed out then gave the status. Every test and fuzz program, the benchmarks and
+  `src/main.cyr` end the whole process now (`sys_exit_group`). Both suites pass.
+- The comments about two compiler defects that are gone
+  (cyrius 6.3.5 and after) went with their workarounds.
+
+### Changed — dependencies
+- **cyrius 6.7.24.** `lib/` was provisioned from empty. The stdlib's `fs.cyr` has a private `_fs_entry` now, so
+  szal's is `_szal_fs_entry`. The main build prints 20 warnings, one fewer.
+- **majra 2.13.1** has to come with that cyrius: from 6.7.21 on, majra 2.9.0 – 2.13.0 frees its growing lists
+  twice.
+- **bote-core 3.9.0** needs cyrius 6.7.21 or newer (it was 6.7.13).
+- **ai-hwaccel 2.5.7, not its latest.** 2.6.0 has a `_hex_digit` that reads a digit, patra 1.17.3 in the stdlib
+  one that writes a digit, and szal links both. `docs/development/majra-vendoring.md` §16.
+- No function szal calls in the three changed its parameters.
+
+### Issues
+- `2026-12-25-szal-http-asks-a-private-address-behind-a-name.md` is new and open.
+- `2026-12-23-hoosh-an-exec-child-inherits-every-descriptor-and-the-signal-mask.md` (from hoosh) is closed and
+  moved to `docs/development/issues/archive/` with its resolution on top.
+- The 2026-10-05 channels issue stays open: majra 2.13.1 still does not build for Windows, and there is no macOS
+  host to run on.
+
 ## [2.3.3] — 2026-11-11
 
 `dist/szal-mcp.cyr` now builds and runs on **agnos**, fixing the issue hoosh 2.12.1 filed. Also

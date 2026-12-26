@@ -5,7 +5,7 @@ description = "szal — workflow engine: step/flow execution with branching, ret
 license = "GPL-3.0-only"
 repository = "https://github.com/MacCracken/szal"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "src/main.cyr"
@@ -25,6 +25,7 @@ output = "build/szal"
 [lib.mcp]
 modules = [
     "src/mcp_bundle.cyr",
+    "src/json.cyr",
     "src/error.cyr",
     "src/state.cyr",
     "src/uuid.cyr",
@@ -58,18 +59,19 @@ modules = [
 stdlib = ["string", "fmt", "alloc", "freelist", "vec", "str", "syscalls", "io", "fs",
           "args", "assert", "test", "hashmap", "tagged", "result", "fnptr", "chrono",
           "thread", "sync", "async", "atomic", "process", "net", "random", "log",
-          "sakshi", "patra", "sigil", "ct", "keccak", "bayan", "bench"]
+          "sakshi", "patra", "sigil", "ct", "keccak", "bayan", "bench", "trait"]
 
 # bote-core + majra + ai-hwaccel are ALL VENDORED at src/vendor/ (hoosh pattern). A [deps.X] block
 # would make `cyrius deps` recurse into each dep's own git sub-deps (lib/ bloat + last-definition-
 # wins symbol collisions).
 #
-# Pins at 2.3.3 — each at its LATEST release (all three pin cyrius 6.7.18, szal's pin, which is
-# also cyrius's latest), vendored byte-for-byte from the tag:
-#   majra       2.13.0  dist/majra.cyr        -> scripts/sync-majra.sh
-#   bote-core   3.8.15  dist/bote-core.cyr    -> scripts/sync-bote.sh       (3.8.6+ refuses a key named twice)
-#   ai-hwaccel  2.5.6   dist/ai-hwaccel.cyr   -> scripts/sync-ai-hwaccel.sh
-# hoosh 2.12.0 vendors the same three files.
+# Pins at 2.4.0 — all three pin cyrius 6.7.24, szal's pin, vendored byte-for-byte from the tag:
+#   majra       2.13.1  dist/majra.cyr        -> scripts/sync-majra.sh
+#   bote-core   3.9.0   dist/bote-core.cyr    -> scripts/sync-bote.sh       (needs cyrius >= 6.7.21)
+#   ai-hwaccel  2.5.7   dist/ai-hwaccel.cyr   -> scripts/sync-ai-hwaccel.sh
+# majra and bote-core are at their latest release. ai-hwaccel is one behind: 2.6.0 defines a
+# `_hex_digit` that reads a digit, the stdlib's patra has one that writes a digit, and szal links both:
+# `cyrius build --strict` refuses the build (docs/development/majra-vendoring.md §16).
 # Nothing is renamed inside a copy since 2.2.0 — szal renames its own side (ADR 0002). bote-core
 # 3.4+ calls sakshi without including it, so "sakshi" must stay in [deps].stdlib above.
 #
@@ -83,7 +85,7 @@ stdlib = ["string", "fmt", "alloc", "freelist", "vec", "str", "syscalls", "io", 
 # Full rationale: docs/development/majra-vendoring.md.
 #
 # COLLISIONS — `scripts/scan-collisions.sh --check` is the authority, NOT the compiler: cycc is blind
-# to fn-vs-var, fn-vs-enum-constant, struct-vs-struct and enum-type-vs-enum-type collisions, and to
+# to fn-vs-var, fn-vs-enum-constant, fn-vs-struct and enum-type-vs-enum-type collisions, and to
 # value-identical duplicates (until cyrius 6.6.8 it also missed every enum-constant conflict past
 # var-table index 1024). The scanner covers all kinds, cross-kind, across szal x majra x bote x
 # ai-hwaccel x the provisioned stdlib, and szal x szal. One intersection remains: REQ_NONE

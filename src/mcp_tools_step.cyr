@@ -27,14 +27,14 @@ fn _step_create_handler(args, claims) {
     if (bayan_json_v_is_str(dv) == 1) { store64(step + SD_DESCRIPTION, bayan_json_v_str(dv)); }
 
     var tv = bayan_json_v_obj_get_by_cstr(o, "timeout_ms");
-    if (bayan_json_v_is_int(tv) == 1) { step = step_with_timeout(step, bayan_json_v_int(tv)); }
+    if (_szal_json_is_u64(tv) == 1) { step = step_with_timeout(step, _szal_json_int(tv)); }
 
     var rv = bayan_json_v_obj_get_by_cstr(o, "max_retries");
-    if (bayan_json_v_is_int(rv) == 1) {
+    if (_szal_json_is_u64(rv) == 1) {
         var delay = 1000;
         var ddv = bayan_json_v_obj_get_by_cstr(o, "retry_delay_ms");
-        if (bayan_json_v_is_int(ddv) == 1) { delay = bayan_json_v_int(ddv); }
-        step = step_with_retries(step, bayan_json_v_int(rv), delay);
+        if (_szal_json_is_u64(ddv) == 1) { delay = _szal_json_int(ddv); }
+        step = step_with_retries(step, _szal_json_u32(rv), delay);
     }
 
     var bv = bayan_json_v_obj_get_by_cstr(o, "rollbackable");

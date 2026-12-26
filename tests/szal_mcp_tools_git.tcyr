@@ -20,11 +20,13 @@ include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/assert.cyr"
 include "lib/io.cyr"
+include "lib/process.cyr"
 include "lib/bayan.cyr"
 include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_process.cyr"
 include "src/mcp_tools_git.cyr"
@@ -62,6 +64,43 @@ fn t_log() {
     assert(bayan_json_v_arr_len(arr) > 0, "has commits");
     var first = bayan_json_v_arr_get(arr, 0);
     assert(bayan_json_v_is_str(bayan_json_v_obj_get_by_cstr(first, "hash")) == 1, "commit has hash");
+    return 0;
+}
+
+# Run a program for a test, `data` on its stdin. Its exit code.
+fn _sh(args, data) {
+    var err[256];
+    var st: i64[2];
+    exec_feed(args, data, strlen(data), &err, 256, 0, &st);
+    return st[0];
+}
+
+# A repository of 11 commits: ten are listed unless more are asked for, and 18446744073709551615
+# (Rust's u64::MAX) asks for the most, 100.
+fn t_log_count() {
+    var a = vec_new();
+    vec_push(a, "git"); vec_push(a, "init"); vec_push(a, "-q");
+    vec_push(a, "-b"); vec_push(a, "main"); vec_push(a, "szal_fgit");
+    assert_eq(_sh(a, ""), 0, "git init");
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < 11) {
+        str_builder_add_cstr(sb, "commit refs/heads/main\ncommitter A <a@example.com> 1700000000 +0000\ndata 2\nc\n\n");
+        i = i + 1;
+    }
+    a = vec_new();
+    vec_push(a, "git"); vec_push(a, "-C"); vec_push(a, "szal_fgit");
+    vec_push(a, "fast-import"); vec_push(a, "--quiet");
+    assert_eq(_sh(a, str_cstr(str_builder_build(sb))), 0, "11 commits");
+    var r = _call(&_git_log_handler, "{\"path\": \"szal_fgit\"}");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 10, "ten by default");
+    r = _call(&_git_log_handler, "{\"path\": \"szal_fgit\", \"count\": 18446744073709551615}");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 11, "all 11 with count = u64::MAX");
+    r = _call(&_git_log_handler, "{\"path\": \"szal_fgit\", \"count\": -1}");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 10, "ten with -1, which is no u64");
+    a = vec_new();
+    vec_push(a, "rm"); vec_push(a, "-rf"); vec_push(a, "szal_fgit");
+    assert_eq(_sh(a, ""), 0, "and it is gone");
     return 0;
 }
 
@@ -126,6 +165,33 @@ fn t_blame_missing() {
     return 0;
 }
 
+# --- path ---
+
+# With a `path` that cannot be entered git must not answer for the repository szal runs in. status and
+# branch read a failed git as no output, as in Rust; the others report it.
+fn t_path_missing() {
+    var why = str_from("git could not be started: its working directory cannot be entered (errno 2)");
+    var args = "{\"path\": \"/no/such/repository\", \"file\": \"VERSION\"}";
+    assert(str_contains(_result_text(_call(&_git_status_handler, args)), str_from("\"branch\": \"\"")), "status");
+    assert(str_contains(_call(&_git_log_handler, args), why), "log");
+    assert(str_contains(_call(&_git_diff_handler, args), why), "diff");
+    assert(str_contains(_result_text(_call(&_git_branch_handler, args)), str_from("\"current\": \"\"")), "branch");
+    assert(str_contains(_call(&_git_blame_handler, args), why), "blame");
+    return 0;
+}
+
+# A NUL byte in any argument is refused.
+fn t_nul() {
+    var why = str_from("a string contains a NUL byte");
+    var args = "{\"path\": \".\\u0000\", \"file\": \"VERSION\"}";
+    assert(str_contains(_call(&_git_status_handler, args), why), "status");
+    assert(str_contains(_call(&_git_log_handler, args), why), "log");
+    assert(str_contains(_call(&_git_diff_handler, "{\"ref1\": \"HEAD\\u0000~1\"}"), why), "diff");
+    assert(str_contains(_call(&_git_branch_handler, args), why), "branch");
+    assert(str_contains(_call(&_git_blame_handler, "{\"file\": \"VERSION\\u0000..\"}"), why), "blame");
+    return 0;
+}
+
 # --- registration ---
 
 fn t_group_registers() {
@@ -148,6 +214,7 @@ fn main() {
 
     test_group("szal_git_log");
     t_log();
+    t_log_count();
 
     test_group("szal_git_diff");
     t_diff();
@@ -162,6 +229,10 @@ fn main() {
     t_blame_traversal();
     t_blame_missing();
 
+    test_group("path and NUL bytes");
+    t_path_missing();
+    t_nul();
+
     test_group("registration");
     t_group_registers();
 
@@ -170,4 +241,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

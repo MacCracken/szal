@@ -1,5 +1,9 @@
-# Vendored libraries — majra 2.13.0, bote-core 3.8.15, ai-hwaccel 2.5.6 at `src/vendor/`
+# Vendored libraries — majra 2.13.1, bote-core 3.9.0, ai-hwaccel 2.5.7 at `src/vendor/`
 
+> **Status at szal 2.4.0 (2026-12-24):** all three moved with cyrius 6.7.24, which each of them pins.
+> majra and bote-core are at their latest release; ai-hwaccel is at 2.5.7, because 2.6.0 cannot be
+> linked beside the stdlib's patra. §16.
+>
 > **Status at szal 2.3.3 (2026-11-11):** bote-core alone moved, 3.8.9 → 3.8.15 (latest; still cyrius
 > 6.7.18). majra 2.13.0, ai-hwaccel 2.5.6 and cyrius 6.7.18 were already the latest releases. All
 > three files are the ones hoosh 2.12.0 (its latest release) vendors. §15.
@@ -49,14 +53,14 @@ metrics vtable (row 10 — shipped now via the shim). All but metrics need the *
 
 | file | release | lines | sync |
 |---|---|---|---|
-| `src/vendor/majra.cyr` | majra **2.13.0** `dist/majra.cyr` (the base bundle) | 6,514 | `scripts/sync-majra.sh` |
-| `src/vendor/bote-core.cyr` | bote **3.8.15** `dist/bote-core.cyr` (`[lib.core]`) | 17,340 | `scripts/sync-bote.sh` |
-| `src/vendor/ai-hwaccel.cyr` | ai-hwaccel **2.5.6** `dist/ai-hwaccel.cyr` | 10,843 | `scripts/sync-ai-hwaccel.sh` |
+| `src/vendor/majra.cyr` | majra **2.13.1** `dist/majra.cyr` (the base bundle) | 6,460 | `scripts/sync-majra.sh` |
+| `src/vendor/bote-core.cyr` | bote **3.9.0** `dist/bote-core.cyr` (`[lib.core]`) | 17,373 | `scripts/sync-bote.sh` |
+| `src/vendor/ai-hwaccel.cyr` | ai-hwaccel **2.5.7** `dist/ai-hwaccel.cyr` | 11,015 | `scripts/sync-ai-hwaccel.sh` |
 
 - **Which release:** the last one whose `cyrius.cyml` pins szal's cyrius — or, where a library has
   no release at that pin, its last release below it (ai-hwaccel at 2.3.0: 2.4.2 pins 6.6.20, and
-  2.5.0 jumps to 6.7.18). The hoosh release on the same pin is a cross-check: it vendors the same
-  files. Find the pins with
+  2.5.0 jumps to 6.7.18), or where its newest one collides (ai-hwaccel at 2.4.0). The hoosh release
+  on the same pin is a cross-check: it vendors the same files. Find the pins with
   `git -C ../<lib> show <tag>:cyrius.cyml | grep '^cyrius = '` per tag (in zsh, write
   `"${tag}:cyrius.cyml"` — a bare `$tag:c…` is read as a history modifier), then pass the tag
   explicitly: `scripts/sync-majra.sh ../majra 2.9.3`. With no tag the scripts take the checkout's
@@ -400,3 +404,29 @@ maintenance bump, and it belongs in its own change with its own tests.
       properties); 15 benchmarks; lint; fmt; doc; `rust-old/` untouched. The same release adds the
       agnos build of the bundle (CHANGELOG 2.3.3, parity-notes §26), which needs nothing new from the
       three libraries.
+
+## 16. 2.4.0 re-sync — majra 2.13.1, bote-core 3.9.0, ai-hwaccel 2.5.7, cyrius 6.7.24 (2026-12-24)
+
+- [x] **Pins:** majra 2.13.0 → **2.13.1** and bote-core 3.8.15 → **3.9.0**, each its latest release;
+      ai-hwaccel 2.5.6 → **2.5.7**. All three pin cyrius 6.7.24, like szal.
+- [x] **Why majra had to move with the toolchain:** on cyrius 6.7.21 or newer, majra 2.9.0 – 2.13.0 frees the
+      buffers of its growing lists and maps twice, because the stdlib frees them itself from there on
+      (majra's CHANGELOG 2.13.1). The two may not be moved apart.
+- [ ] **ai-hwaccel 2.6.0, its latest, is not taken.** It defines `_hex_digit(c)`, which reads a digit
+      (`src/detect/platform.cyr`); patra 1.17.3, in the stdlib, defines `_hex_digit(v)`, which writes
+      one. szal links both. The scan flags the pair, and `cyrius build --strict` refuses it:
+      `duplicate fn '_hex_digit' is defined in lib/patra.cyr and src/vendor/ai-hwaccel.cyr`. It waits
+      on a rename in ai-hwaccel; szal does not edit the vendored copy.
+- [x] **Size:** majra 6,514 → 6,460 lines, bote-core 17,340 → 17,373, ai-hwaccel 10,843 → 11,015.
+- [x] **API:** no fn szal calls changed signature or vanished (24 majra, 20 bote, 7 ai-hwaccel, compared
+      over the old and new dists), and the `REQ_*` / `FAMILY_*` values are the same.
+- [x] **bote-core's requirements:** cyrius ≥ 6.7.21 now (it was 6.7.13), its requires block still `hashmap`
+      + `sys`, `sakshi` still from the consumer.
+- [x] **The tools' limiters outlive an arena:** majra's `ratelimit_new` allocates its map and mutex with
+      the process allocator, so a limiter made inside a consumer's `alloc_push` scope went back with it.
+      szal makes and uses its limiters under `alloc_push(fl_allocator())` (`src/mcp_pool.cyr`, whose
+      STORAGE note names the two cases where alloc_push refuses).
+- [x] **Scan:** one intersection (`REQ_NONE`); consumer-check clean, generic and against hoosh 3.0.2.
+- [x] Main build 20 warnings (the `large static data` one is gone); 49/49 test files, 2,200 assertions;
+      5/5 fuzz (355,310 properties); 15 benchmarks; lint; fmt; doc; the agnos smoke; `rust-old/`
+      untouched.

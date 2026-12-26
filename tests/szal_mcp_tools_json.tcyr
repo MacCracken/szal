@@ -25,6 +25,7 @@ include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_json.cyr"
 
@@ -106,6 +107,19 @@ fn t_diff_int_float() {
     return 0;
 }
 
+# Integers past i64, up to u64::MAX, compare exactly.
+fn t_diff_u64() {
+    var r = _call(&_json_diff_handler, "{\"a\": \"18446744073709551615\", \"b\": \"[18446744073709551615]\"}");
+    assert(str_contains(_result_text(r), str_from("\"equal\": false")), "a number is no array");
+    r = _call(&_json_diff_handler, "{\"a\": \"[18446744073709551615]\", \"b\": \"[18446744073709551615]\"}");
+    assert(str_contains(_result_text(r), str_from("\"equal\": true")), "u64::MAX is u64::MAX");
+    r = _call(&_json_diff_handler, "{\"a\": \"18446744073709551615\", \"b\": \"18446744073709551614\"}");
+    assert(str_contains(_result_text(r), str_from("\"equal\": false")), "and not one less");
+    r = _call(&_json_diff_handler, "{\"a\": \"9223372036854775808\", \"b\": \"-9223372036854775808\"}");
+    assert(str_contains(_result_text(r), str_from("\"equal\": false")), "2^63 is not -2^63");
+    return 0;
+}
+
 # --- szal_json_validate ---
 
 # Valid JSON reports valid:true + its type. (json_tools.rs 262-268)
@@ -114,6 +128,8 @@ fn t_validate_ok() {
     var text = _result_text(r);
     assert(str_contains(text, str_from("\"valid\": true")), "valid true");
     assert(str_contains(text, str_from("\"type\": \"object\"")), "type object");
+    var u = _call(&_json_validate_handler, "{\"json\": \"18446744073709551615\"}");
+    assert(str_contains(_result_text(u), str_from("\"type\": \"number\"")), "u64::MAX is a number");
     return 0;
 }
 
@@ -150,6 +166,7 @@ fn main() {
     t_diff_not_equal();
     t_diff_key_order();
     t_diff_int_float();
+    t_diff_u64();
 
     test_group("szal_json_validate");
     t_validate_ok();
@@ -163,4 +180,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

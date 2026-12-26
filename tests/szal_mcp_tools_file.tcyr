@@ -26,6 +26,7 @@ include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "lib/fs.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_file.cyr"
 
@@ -98,9 +99,152 @@ fn t_dir_list() {
     assert(str_contains(r, str_from("\"isError\":false")), "dir_list ok");
     var arr = bayan_json_v_parse(_result_text(r));
     assert_eq(bayan_json_v_arr_len(arr), 2, "two entries");
+    r = _call(&_dir_list_handler, "{\"path\": \"szal_fdir\", \"max_entries\": 1}");
+    assert(str_contains(r, str_from("\"isError\":false")), "max_entries 1 is no error");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 1, "one entry");
     syscall(87, "szal_fdir/a.txt");
     syscall(87, "szal_fdir/b.txt");
     syscall(84, "szal_fdir");
+    return 0;
+}
+
+# 500 entries unless more are asked for; 18446744073709551615 (Rust's u64::MAX) asks for the most, 10,000.
+fn t_dir_list_many() {
+    assert_eq(xmkdir("szal_fmany", 493), 0, "a directory");
+    var i = 0;
+    while (i < 501) {
+        var p = str_cstr(str_from("szal_fmany/000"));
+        store8(p + 11, 48 + i / 100);
+        store8(p + 12, 48 + i / 10 % 10);
+        store8(p + 13, 48 + i % 10);
+        file_write_all(p, "", 0);
+        i = i + 1;
+    }
+    var r = _call(&_dir_list_handler, "{\"path\": \"szal_fmany\"}");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 500, "500 entries by default");
+    r = _call(&_dir_list_handler, "{\"path\": \"szal_fmany\", \"max_entries\": 18446744073709551615}");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 501, "all 501 with max_entries = u64::MAX");
+    r = _call(&_dir_list_handler, "{\"path\": \"szal_fmany\", \"max_entries\": -1}");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 500, "500 with -1, which is no u64");
+    i = 0;
+    while (i < 501) {
+        var q = str_cstr(str_from("szal_fmany/000"));
+        store8(q + 11, 48 + i / 100);
+        store8(q + 12, 48 + i / 10 % 10);
+        store8(q + 13, 48 + i % 10);
+        sys_unlink(q);
+        i = i + 1;
+    }
+    assert_eq(sys_rmdir("szal_fmany"), 0, "and it is gone");
+    return 0;
+}
+
+# A directory that cannot be listed is an error, and an empty one is not: Rust answers "failed to list".
+fn t_dir_list_refused() {
+    var r = _call(&_dir_list_handler, "{\"path\": \"szal_no_such_dir\"}");
+    assert(str_contains(r, str_from("\"isError\":true")), "a directory that does not exist");
+    assert(str_contains(r, str_from("failed to list ")), "names what failed");
+    assert(str_contains(r, str_from("\"error_code\":\"io_error\"")), "as an io_error");
+    file_write_all("szal_fplain.txt", "x", 1);
+    r = _call(&_dir_list_handler, "{\"path\": \"szal_fplain.txt\", \"max_entries\": 0}");
+    assert(str_contains(r, str_from("\"isError\":true")), "a file");
+    sys_unlink("szal_fplain.txt");
+    sys_mkdir("szal_fempty", 0x1FF);
+    r = _call(&_dir_list_handler, "{\"path\": \"szal_fempty\"}");
+    assert(str_contains(r, str_from("\"isError\":false")), "an empty directory is no error");
+    assert(str_eq_cstr(_result_text(r), "[]"), "and has no entry");
+    # A subdirectory that cannot be read is passed over (root reads it, so then it is only empty).
+    sys_mkdir("szal_fempty/shut", 0);
+    file_write_all("szal_fempty/open.txt", "x", 1);
+    r = _call(&_dir_list_handler, "{\"path\": \"szal_fempty\", \"recursive\": true}");
+    assert(str_contains(r, str_from("\"isError\":false")), "a subdirectory that cannot be read is no error");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_parse(_result_text(r))), 2, "both entries are listed");
+    sys_unlink("szal_fempty/open.txt");
+    sys_rmdir("szal_fempty/shut");
+    sys_rmdir("szal_fempty");
+    return 0;
+}
+
+# --- UTF-8 ---
+
+# Bytes that are not UTF-8 are an error, as Rust's read_to_string; max_bytes cuts before a character
+# that does not fit.
+fn t_read_utf8() {
+    # a é € 😀 b: characters of 1, 2, 3, 4 and 1 bytes.
+    file_write_all("szal_fu.txt", "aé€😀b", 11);
+    var bad = 0;
+    var max = 1;
+    while (max <= 12) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "{\"path\": \"szal_fu.txt\", \"max_bytes\": ");
+        str_builder_add_int(sb, max);
+        str_builder_add_cstr(sb, "}");
+        var got = str_len(_result_text(_call(&_file_read_handler, str_cstr(str_builder_build(sb)))));
+        var want = 1;
+        if (max >= 3) { want = 3; }
+        if (max >= 6) { want = 6; }
+        if (max >= 10) { want = 10; }
+        if (max >= 11) { want = 11; }
+        if (got != want) { bad = bad + 1; }
+        max = max + 1;
+    }
+    assert_eq(bad, 0, "cut at a character for max_bytes 1 to 12");
+    file_write_all("szal_fu.txt", "caf\xE9", 4);
+    var r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\"}");
+    assert(str_contains(r, str_from("\"isError\":true")), "Latin-1 text -> error");
+    assert(str_contains(r, str_from("szal_fu.txt: it is not UTF-8 text")), "and says why");
+    file_write_all("szal_fu.txt", "a\xBF\xBF\xBF\xBF\xBF", 6);
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\", \"max_bytes\": 5}");
+    assert(str_contains(r, str_from("it is not UTF-8 text")), "also when it is cut");
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\", \"max_bytes\": 4}");
+    assert(str_contains(r, str_from("it is not UTF-8 text")), "three such bytes before the cut are not dropped");
+    file_write_all("szal_fu.txt", "\xBF\xBF\xBF", 3);
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\", \"max_bytes\": 2}");
+    assert(str_contains(r, str_from("it is not UTF-8 text")), "nor a file that begins with them");
+    # A byte after the cut that belongs to no character does not take the whole one before it along.
+    file_write_all("szal_fu.txt", "\xC3\xA9\x80zz", 5);
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\", \"max_bytes\": 2}");
+    assert(str_eq_cstr(_result_text(r), "é"), "a whole character before a stray byte is kept");
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\", \"max_bytes\": 3}");
+    assert(str_contains(r, str_from("it is not UTF-8 text")), "the stray byte itself is refused");
+    file_write_all("szal_fu.txt", "a\xE2\x82zz", 5);
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\", \"max_bytes\": 2}");
+    assert(str_contains(r, str_from("it is not UTF-8 text")), "and so is the start of a character that never comes");
+    file_write_all("szal_fu.txt", "", 0);
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fu.txt\"}");
+    assert_eq(str_len(_result_text(r)), 0, "an empty file is empty text");
+    sys_unlink("szal_fu.txt");
+    return 0;
+}
+
+# max_bytes is a limit and no size to allocate: u64::MAX reads the file, as in Rust.
+fn t_read_no_limit() {
+    file_write_all("szal_fl.txt", "hello", 5);
+    var r = _call(&_file_read_handler, "{\"path\": \"szal_fl.txt\", \"max_bytes\": 18446744073709551615}");
+    assert(str_eq_cstr(_result_text(r), "hello"), "max_bytes = u64::MAX reads all of it");
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fl.txt\", \"max_bytes\": 1000000000000}");
+    assert(str_eq_cstr(_result_text(r), "hello"), "and so does 10^12");
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fl.txt\", \"max_bytes\": -1}");
+    assert(str_eq_cstr(_result_text(r), "hello"), "-1 is no u64: the default limit");
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fl.txt\", \"max_bytes\": 0}");
+    assert(str_contains(r, str_from("\"isError\":false")), "max_bytes 0 is no error");
+    assert_eq(str_len(_result_text(r)), 0, "and gives no text");
+    var big = alloc(1048586);
+    memset(big, 120, 1048586);
+    file_write_all("szal_fl.txt", big, 1048586);
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fl.txt\", \"max_bytes\": 2000000}");
+    assert_eq(str_len(_result_text(r)), 1048586, "a file larger than the default limit is read whole");
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fl.txt\", \"max_bytes\": 18446744073709551615}");
+    assert_eq(str_len(_result_text(r)), 1048586, "and with max_bytes = u64::MAX");
+    sys_unlink("szal_fl.txt");
+    r = _call(&_file_read_handler, "{\"path\": \"szal_fl.txt\"}");
+    assert(str_contains(r, str_from("failed to read ")), "a file that is not there is an error");
+    # A file of /proc has the size 0 and text all the same.
+    var home = _mcp_getcwd();
+    assert_eq(sys_chdir("/proc/self"), 0, "in /proc/self");
+    r = _call(&_file_read_handler, "{\"path\": \"comm\", \"max_bytes\": 4096}");
+    assert(str_len(_result_text(r)) > 0, "a file of /proc is read");
+    assert_eq(sys_chdir(home), 0, "and back");
     return 0;
 }
 
@@ -169,9 +313,13 @@ fn main() {
     t_read_outside();
     t_read_traversal();
     t_read_missing_field();
+    t_read_utf8();
+    t_read_no_limit();
 
     test_group("szal_dir_list");
     t_dir_list();
+    t_dir_list_refused();
+    t_dir_list_many();
 
     test_group("szal_file_stat");
     t_file_stat();
@@ -189,4 +337,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

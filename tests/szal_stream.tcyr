@@ -25,6 +25,7 @@ include "lib/log.cyr"
 include "lib/thread.cyr"
 include "lib/async.cyr"
 include "src/vendor/majra.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -75,6 +76,19 @@ fn t_progress_to_sse() {
     assert(str_ends_with(fr, str_from("\n\n")), "ends with blank line");
     return 0;
 }
+# A name and data that are not UTF-8: the data line is JSON any reader takes.
+fn t_progress_to_sse_not_utf8() {
+    var o = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(o, str_from("file"), bayan_json_v_str_new(str_from("caf\xE9")));
+    var fr = progress_to_sse(_prog("up\xFFload", "u-id", o));
+    var at = str_index_of_cstr(fr, "data: ");
+    assert(at > 0, "has a data line");
+    var data = str_sub(fr, at + 6, str_len(fr) - at - 8);
+    assert(bayan_json_v_parse(data) != 0, "any JSON reader takes it");
+    assert(str_contains(data, str_from("\"step_name\":\"up\xEF\xBF\xBDload\"")), "U+FFFD in the name");
+    assert(str_contains(data, str_from("\"file\":\"caf\xEF\xBF\xBD\"")), "and in the data");
+    return 0;
+}
 fn t_hub_delivers() {
     var hub = hub_new(16);
     var rx = hub_subscribe(hub);
@@ -122,6 +136,7 @@ fn main() {
     t_sse_multiline();
     t_sse_absent();
     t_progress_to_sse();
+    t_progress_to_sse_not_utf8();
 
     test_group("ProgressHub fan-out");
     t_hub_delivers();
@@ -134,4 +149,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

@@ -26,6 +26,7 @@ include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "lib/thread.cyr"
 include "src/vendor/majra.cyr"
+include "src/json.cyr"
 include "src/mcp_pool.cyr"
 include "src/mcp_tenant.cyr"
 
@@ -240,6 +241,26 @@ fn t_serde() {
     return 0;
 }
 
+# An id, a name and a tool that are not UTF-8: the JSON is, with U+FFFD for each byte.
+fn t_serde_not_utf8() {
+    var ctx = tenant_ctx_new(str_from("ten\xE9"), str_from("\xFFname"), tenant_quota_new(f64_from(1), 1),
+        tenant_allowed_set(_tools1("tool\x80")));
+    var json = tenant_ctx_to_json(ctx);
+    assert(bayan_json_v_parse(json) != 0, "any JSON reader takes the text");
+    assert(str_contains(json, str_from("\"tenant_id\":\"ten\xEF\xBF\xBD\"")), "U+FFFD in the id");
+    assert(str_contains(json, str_from("\"display_name\":\"\xEF\xBF\xBDname\"")), "in the display name");
+    assert(str_contains(json, str_from("[\"tool\xEF\xBF\xBD\"]")), "and in a tool");
+    # Written by szal before 2.4.0, the byte itself:
+    var old = tenant_ctx_from_json(str_from("{\"tenant_id\":\"ten\xE9\",\"quota\":{\"max_requests_per_sec\":18446744073709551615,\"max_concurrent_flows\":18446744073709551615}}"));
+    assert(old != 0, "an older one still reads");
+    assert(str_eq_cstr(tenant_ctx_id(old), "ten\xEF\xBF\xBD"), "with U+FFFD for the byte");
+    assert_eq(tenant_quota_max_flows(tenant_ctx_quota(old)), 4294967295, "a number past u32 is the largest u32");
+    assert_eq(tenant_quota_rate(tenant_ctx_quota(old)), 0x43F0000000000000, "and as a rate 2^64");
+    var neg = tenant_ctx_from_json(str_from("{\"tenant_id\":\"n\",\"quota\":{\"max_requests_per_sec\":1,\"max_concurrent_flows\":-1}}"));
+    assert_eq(tenant_quota_max_flows(tenant_ctx_quota(neg)), 0, "a negative number of flows is 0");
+    return 0;
+}
+
 fn main() {
     test_group("NetworkPool");
     t_http_burst();
@@ -269,10 +290,11 @@ fn main() {
 
     test_group("tenant serde");
     t_serde();
+    t_serde_not_utf8();
 
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

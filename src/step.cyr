@@ -538,7 +538,7 @@ fn step_to_json(s) {
     }
     bayan_json_v_obj_set(o, str_from("hardware"),
       bayan_json_v_int_new(step_hardware(s)));
-    return bayan_json_v_build(o);
+    return _szal_json_build(o);
 }
 
 # Build a StepDef from a parsed json_v object with serde-default semantics: every optional /
@@ -568,16 +568,16 @@ fn _step_from_v(o) {
     }
     # timeout_ms / max_retries / retry_delay_ms (defaults already set by step_new)
     var to_v = bayan_json_v_obj_get_by_cstr(o, "timeout_ms");
-    if (bayan_json_v_is_int(to_v) == 1) {
-        store64(s + SD_TIMEOUT_MS, bayan_json_v_int(to_v));
+    if (_szal_json_is_u64(to_v) == 1) {
+        store64(s + SD_TIMEOUT_MS, _szal_json_int(to_v));
     }
     var mr_v = bayan_json_v_obj_get_by_cstr(o, "max_retries");
-    if (bayan_json_v_is_int(mr_v) == 1) {
-        store64(s + SD_MAX_RETRIES, bayan_json_v_int(mr_v));
+    if (_szal_json_is_u64(mr_v) == 1) {
+        store64(s + SD_MAX_RETRIES, _szal_json_u32(mr_v));
     }
     var rd_v = bayan_json_v_obj_get_by_cstr(o, "retry_delay_ms");
-    if (bayan_json_v_is_int(rd_v) == 1) {
-        store64(s + SD_RETRY_DELAY_MS, bayan_json_v_int(rd_v));
+    if (_szal_json_is_u64(rd_v) == 1) {
+        store64(s + SD_RETRY_DELAY_MS, _szal_json_int(rd_v));
     }
     # backoff (#[serde(default)] -> Fixed when missing/unknown)
     var bk_v = bayan_json_v_obj_get_by_cstr(o, "backoff");
@@ -638,8 +638,8 @@ fn _step_from_v(o) {
     }
     # hardware (#[serde(default)] -> REQ_NONE when missing)
     var hw_v = bayan_json_v_obj_get_by_cstr(o, "hardware");
-    if (bayan_json_v_is_int(hw_v) == 1) {
-        store64(s + SD_HARDWARE, bayan_json_v_int(hw_v));
+    if (_szal_json_is_int(hw_v) == 1) {
+        store64(s + SD_HARDWARE, _szal_json_int(hw_v));
     }
     return s;
 }
@@ -647,7 +647,7 @@ fn _step_from_v(o) {
 # Deserialize a StepDef from a JSON object Str with serde-default semantics (missing backoff/
 # trigger_mode/sub_steps/optionals default rather than fail). Returns 0 on parse failure.
 fn step_from_json(json) {
-    var o = bayan_json_v_parse(json);
+    var o = _szal_json_parse(json);
     if (o == 0) { return 0; }
     return _step_from_v(o);
 }
@@ -675,7 +675,7 @@ fn step_result_to_json(r) {
     } else {
         bayan_json_v_obj_set(o, str_from("error"), bayan_json_v_str_new(err));
     }
-    return bayan_json_v_build(o);
+    return _szal_json_build(o);
 }
 
 # Build a StepResult from a parsed json_v object. Mirrors the StepResult serde Deserialize
@@ -708,10 +708,10 @@ fn _step_result_from_v(o) {
     # duration_ms / attempts (default 0)
     var dur = 0;
     var dur_v = bayan_json_v_obj_get_by_cstr(o, "duration_ms");
-    if (bayan_json_v_is_int(dur_v) == 1) { dur = bayan_json_v_int(dur_v); }
+    if (_szal_json_is_u64(dur_v) == 1) { dur = _szal_json_int(dur_v); }
     var att = 0;
     var att_v = bayan_json_v_obj_get_by_cstr(o, "attempts");
-    if (bayan_json_v_is_int(att_v) == 1) { att = bayan_json_v_int(att_v); }
+    if (_szal_json_is_u64(att_v) == 1) { att = _szal_json_u32(att_v); }
     var r = szal_step_result_new(hi, lo, status, out, dur, att);
     if (r == 0) { return 0; }
     # error (Option<String>; null/absent -> None)
@@ -725,7 +725,7 @@ fn _step_result_from_v(o) {
 # Deserialize a StepResult from a JSON object Str. Inverse of step_result_to_json. Returns 0 on
 # parse failure / OOM.
 fn step_result_from_json(json) {
-    var o = bayan_json_v_parse(json);
+    var o = _szal_json_parse(json);
     if (o == 0) { return 0; }
     return _step_result_from_v(o);
 }

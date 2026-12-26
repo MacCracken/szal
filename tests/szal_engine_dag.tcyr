@@ -25,6 +25,7 @@ include "lib/log.cyr"
 include "lib/thread.cyr"
 include "lib/async.cyr"
 include "src/vendor/majra.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -174,4 +175,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

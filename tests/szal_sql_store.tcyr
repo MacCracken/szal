@@ -30,6 +30,7 @@ include "lib/fs.cyr"
 include "lib/process.cyr"
 include "src/vendor/ai-hwaccel.cyr"
 include "src/vendor/majra.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -107,6 +108,25 @@ fn t_remove(db) {
     assert_eq(sqlite_store_remove(db, str_from("e1")), 0, "second remove -> 0");
     return 0;
 }
+# A step that failed with a program's bytes in its message: the record is stored and read back.
+fn _h_bytes(step, ctx) { return Err(str_from("caf\xE9: it's not found")); }
+fn t_error_bytes(db) {
+    _fresh(db);
+    var flow = flow_new(str_from("bytes"), FLOW_SEQUENTIAL);
+    flow_add_step(flow, step_new(str_from("a")));
+    var exec_id = uuid_to_str(flow_id_hi(flow), flow_id_lo(flow));
+    var e = engine_with_execution_store(engine_new(engine_config_default(), cb_new(&_h_bytes, 0)),
+      sqlite_store_engine_sink(db));
+    engine_run(e, flow);
+    var rec = sqlite_store_get(db, exec_id);
+    assert(rec != 0, "the record is there");
+    assert_eq(execution_record_state(rec), STATE_FAILED, "Failed");
+    var res = execution_record_result(rec);
+    assert(res != 0, "with its result");
+    var err = step_result_error(flow_result_step_at(res, 0));
+    assert(str_contains(err, str_from("caf�: it's not found")), "and the message, U+FFFD for the byte");
+    return 0;
+}
 fn t_engine_sink(db) {
     _fresh(db);
     var sink = sqlite_store_engine_sink(db);
@@ -143,11 +163,13 @@ fn main() {
 
     test_group("engine sink persistence");
     t_engine_sink(db);
+    t_error_bytes(db);
 
     sqlite_store_close(db);
+    assert_eq(sys_unlink("/tmp/szal_sqlstore_test.patra"), 0, "no file is left behind");
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

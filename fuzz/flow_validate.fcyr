@@ -47,6 +47,7 @@ include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -182,8 +183,6 @@ fn fz_rand_edges(n, density, allow_self, descending_only) {
 #   1  = Err(SZAL_ERR_CYCLE)
 #   2  = Err(SZAL_ERR_FLOW_INVALID)
 #   3  = Err(some other code)
-# Wrapped in a helper rather than called inline: flow_validate reaches str_builder and the szal
-# error buffer, and this toolchain miscompiles some inline cross-module call shapes (CO-01).
 fn fz_verdict(f) {
     var r_t, r_v = flow_validate(f);
     if (is_ok(r_t) == 1) { return 0; }
@@ -532,4 +531,4 @@ fn main() {
 }
 
 var rc = main();
-syscall(60, rc);
+sys_exit_group(rc);

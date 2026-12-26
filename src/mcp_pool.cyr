@@ -9,8 +9,37 @@
 # `map_new`, so the same host shares a bucket across calls and distinct hosts are independent
 # (pool.rs separate_hosts_have_independent_limits). check_* return 1 (allowed) / 0 (rejected).
 #
-# Usage: include AFTER src/vendor/majra.cyr (ratelimit_new/ratelimit_check) + lib/alloc.cyr.
-# Requires: src/vendor/majra.cyr, lib/alloc.cyr.
+# STORAGE: the pool lives as long as the process, while a caller may route alloc() into an arena of its
+# own around a call (cyrius 6.7.19's alloc_push). A limiter built, or whose bucket map grew, inside such
+# a scope would be gone at the alloc_pop, so everything here comes from the freelist, which no scope
+# and no alloc_reset() takes back: _szal_ratelimit_new / _szal_ratelimit_check open a scope over
+# fl_allocator() around majra's own. alloc_push refuses in two cases, and majra's map then comes from
+# where the caller's own alloc() does:
+#   - a thread has started: the default heap, since no scope routes any more. Only alloc_reset() takes
+#     that back.
+#   - the caller has all 16 scopes open: the innermost one, whose end then takes the limiter or its map
+#     along, and a later call can wait on the lock that was in it for good. Keep to 15 around a call that
+#     reaches a limiter.
+#
+# Usage: include AFTER src/vendor/majra.cyr (ratelimit_new/ratelimit_check) + lib/alloc.cyr +
+#   lib/freelist.cyr.
+# Requires: src/vendor/majra.cyr, lib/alloc.cyr, lib/freelist.cyr.
+
+# majra's ratelimit_new with everything it allocates taken from the freelist (see STORAGE above).
+fn _szal_ratelimit_new(rate_x1000, burst) {
+    var scoped = alloc_push(fl_allocator());
+    var rl = ratelimit_new(rate_x1000, burst);
+    if (scoped == 0) { alloc_pop(); }
+    return rl;
+}
+
+# majra's ratelimit_check, likewise: a new key can grow the limiter's bucket map.
+fn _szal_ratelimit_check(rl, key) {
+    var scoped = alloc_push(fl_allocator());
+    var ok = ratelimit_check(rl, key);
+    if (scoped == 0) { alloc_pop(); }
+    return ok;
+}
 
 # NetworkPool layout: { http_rl@0, dns_rl@8, port_rl@16 }.
 enum NetPoolL {
@@ -22,26 +51,26 @@ enum NetPoolL {
 
 # NetworkPool::new — three rate limiters with the pool.rs default rate/burst settings.
 fn szal_network_pool_new() {
-    var p = alloc(NP_SIZE);
-    store64(p + NP_HTTP, ratelimit_new(10000, 50));
-    store64(p + NP_DNS, ratelimit_new(100000, 200));
-    store64(p + NP_PORT, ratelimit_new(50000, 100));
+    var p = fl_alloc(NP_SIZE);
+    store64(p + NP_HTTP, _szal_ratelimit_new(10000, 50));
+    store64(p + NP_DNS, _szal_ratelimit_new(100000, 200));
+    store64(p + NP_PORT, _szal_ratelimit_new(50000, 100));
     return p;
 }
 
 # NetworkPool::check_http — is an HTTP request to `host` (cstr) allowed under the rate limit?
 fn szal_pool_check_http(p, host) {
-    return ratelimit_check(load64(p + NP_HTTP), host);
+    return _szal_ratelimit_check(load64(p + NP_HTTP), host);
 }
 
 # NetworkPool::check_dns — is a DNS lookup for `domain` (cstr) allowed under the rate limit?
 fn szal_pool_check_dns(p, domain) {
-    return ratelimit_check(load64(p + NP_DNS), domain);
+    return _szal_ratelimit_check(load64(p + NP_DNS), domain);
 }
 
 # NetworkPool::check_port — is a port scan for `key` (cstr) allowed under the rate limit?
 fn szal_pool_check_port(p, key) {
-    return ratelimit_check(load64(p + NP_PORT), key);
+    return _szal_ratelimit_check(load64(p + NP_PORT), key);
 }
 
 # Global network pool (Rust's `static NETWORK_POOL: LazyLock<NetworkPool>`). The lazy-init guard is

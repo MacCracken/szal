@@ -6,12 +6,11 @@
 #
 # Handler follows the bote ABI + the porting pattern in docs/development/state.md.
 #
-# PARITY NOTE (float formatting): integer results format as i64 (exact, matching Rust). Non-integer
-# results use fmt_float_buf + trailing-zero strip rather than Rust's shortest-round-trip Display, so
-# some fractional results may render with slightly different precision. The math_tools.rs tests use
-# integer results. Recorded §18.
+# A whole result below 2^63 is written as an i64, any other with bayan_f64_to_display, the digits
+# Rust's `{}` prints. Through 2.3.3 it was ten decimals with the zeros at the end cut off, which wrote
+# 1e20 as `1.0000000000e+2` and 1/100000000000 as `0` (parity-notes §18).
 #
-# Usage: include AFTER lib/math.cyr (f64_parse_ok/trunc/fract) + src/mcp.cyr (+ lib/bayan, lib/str).
+# Usage: include AFTER lib/math.cyr (f64_parse_ok/fmod/fract) + src/mcp.cyr (+ lib/bayan, lib/str).
 #
 # Token kinds are MEV_TOK_*, never bare TOK_*: src/condition.cyr owns TOK_LPAREN/TOK_RPAREN (13/14)
 # and this enum used to redeclare them as 6/7. Cyrius resolves enum constants in one flat namespace
@@ -78,18 +77,26 @@ fn _scan_number_end(d, n, start) {
     return i;
 }
 
-# Parse d[start..end] (optionally negated) as f64; on failure sets ec.err and returns 0.0.
+# Parse d[start..end] (optionally negated) as f64; on failure sets ec.err and returns 0.0. Two dots are a
+# failure: Rust's parse::<f64> takes the whole text or none of it, and f64_parse_ok stops at the second.
 fn _mev_num(d, start, end, neg, ec) {
     var len = end - start;
     var buf = alloc(len + 2);
     var off = 0;
     if (neg == 1) { store8(buf, 45); off = 1; }
     var k = 0;
+    var dots = 0;
     while (k < len) {
-        store8(buf + off + k, load8(d + start + k));
+        var c = load8(d + start + k);
+        if (c == 46) { dots = dots + 1; }
+        store8(buf + off + k, c);
         k = k + 1;
     }
     store8(buf + off + len, 0);
+    if (dots > 1) {
+        _ec_seterr(ec, str_from("invalid number"));
+        return f64_from(0);
+    }
     var out = alloc(8);
     if (f64_parse_ok(buf, out) == 0) {
         _ec_seterr(ec, str_from("invalid number"));
@@ -215,7 +222,7 @@ fn _mev_mul_div(ec) {
                     _ec_seterr(ec, str_from("modulo by zero"));
                     return f64_from(0);
                 }
-                left = f64_sub(left, f64_mul(f64_trunc(f64_div(left, r3)), r3));
+                left = f64_fmod(left, r3);
             } else { go = 0; }
         }
     }
@@ -272,13 +279,10 @@ fn _mev_eval(expr) {
     return ec;
 }
 
-# Format an f64 with up to 10 decimals, stripping trailing zeros and any trailing '.'.
-fn _fmt_f64_clean(val) {
-    var buf = alloc(64);
-    var len = fmt_float_buf(val, buf, 10);
-    while (len > 0 && (load8(buf + len - 1) & 0xFF) == 48) { len = len - 1; }
-    if (len > 0 && (load8(buf + len - 1) & 0xFF) == 46) { len = len - 1; }
-    return str_new(buf, len);
+# Format an f64 as Rust's `{}` does: the shortest digits that read back to it, never an exponent.
+fn _math_fmt_f64(val) {
+    var buf = alloc(330);
+    return str_new(buf, bayan_f64_to_display(val, buf));
 }
 
 # szal_math_eval handler. Mirrors MathEval::call (math_tools.rs 21-58).
@@ -311,7 +315,7 @@ fn _math_eval_handler(args, claims) {
         var iv = f64_to(val);
         out = str_from_int(iv);
     } else {
-        out = _fmt_f64_clean(val);
+        out = _math_fmt_f64(val);
     }
     var r = szal_result_ok(out);
     return str_data(r);

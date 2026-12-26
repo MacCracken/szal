@@ -1,0 +1,212 @@
+# szal_json.tcyr — src/json.cyr: UTF-8 checking and replacement, and integers past i64.
+#
+# The expected values come from outside szal: the replacement examples of the Unicode Standard (tables
+# 3-8 to 3-11, which Rust's String::from_utf8_lossy follows) and the number of characters each length
+# of UTF-8 has.
+#
+#   cyrius build --strict --no-deps tests/szal_json.tcyr build/test_json && ./build/test_json
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+include "lib/bayan.cyr"
+include "src/json.cyr"
+
+# Of all texts of two bytes, 128 * 128 + 1920 are UTF-8; of three beginning E0..EF, 61440.
+fn t_utf8_counts() {
+    var b[8];
+    var two = 0;
+    var i = 0;
+    while (i < 65536) {
+        store8(&b, i >> 8);
+        store8(&b + 1, i & 0xFF);
+        if (_szal_utf8_bad(&b, 0, 2) == 2) { two = two + 1; }
+        i = i + 1;
+    }
+    assert_eq(two, 128 * 128 + 1920, "two bytes");
+    var three = 0;
+    i = 0xE00000;
+    while (i < 0xF00000) {
+        store8(&b, i >> 16);
+        store8(&b + 1, (i >> 8) & 0xFF);
+        store8(&b + 2, i & 0xFF);
+        if (_szal_utf8_step(&b, 0, 3) == 3) { three = three + 1; }
+        i = i + 1;
+    }
+    assert_eq(three, 61440, "three bytes: U+0800 to U+FFFF without the surrogates");
+    # Four: the last two bytes only at the edges of 80..BF, so 2 * 2 of 64 * 64.
+    var edge[8];
+    store32(&edge, 0xC0BF807F);
+    var four = 0;
+    i = 0xF000;
+    while (i < 0x10000) {
+        var j = 0;
+        while (j < 16) {
+            store8(&b, i >> 8);
+            store8(&b + 1, i & 0xFF);
+            store8(&b + 2, load8(&edge + (j >> 2)));
+            store8(&b + 3, load8(&edge + (j & 3)));
+            if (_szal_utf8_step(&b, 0, 4) == 4) { four = four + 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    assert_eq(four, 0x100000 / 4096 * 4, "four bytes: U+10000 to U+10FFFF");
+    return 0;
+}
+
+# `hex` read as bytes, made lossy, written as hex again.
+fn _lossy_hex(hex) {
+    var n = strlen(hex) / 2;
+    var d = alloc(n + 1);
+    var i = 0;
+    while (i < n) {
+        store8(d + i, _nib(load8(hex + i * 2)) * 16 + _nib(load8(hex + i * 2 + 1)));
+        i = i + 1;
+    }
+    var out = _szal_utf8_lossy(str_new(d, n));
+    var sb = str_builder_new();
+    var digits = "0123456789ABCDEF";
+    i = 0;
+    while (i < str_len(out)) {
+        var c = load8(str_data(out) + i);
+        str_builder_add_byte(sb, load8(digits + (c >> 4)));
+        str_builder_add_byte(sb, load8(digits + (c & 15)));
+        i = i + 1;
+    }
+    return str_cstr(str_builder_build(sb));
+}
+fn _nib(c) { if (c >= 65) { return c - 55; } return c - 48; }
+
+fn t_utf8_lossy() {
+    assert_streq(_lossy_hex("C0AFE080BFF0818241"),
+        "EFBFBDEFBFBDEFBFBDEFBFBDEFBFBDEFBFBDEFBFBDEFBFBD41", "table 3-8: overlong forms");
+    assert_streq(_lossy_hex("EDA080EDBFBFEDAF41"),
+        "EFBFBDEFBFBDEFBFBDEFBFBDEFBFBDEFBFBDEFBFBDEFBFBD41", "table 3-9: surrogates");
+    assert_streq(_lossy_hex("F4919293FF4180BF42"),
+        "EFBFBDEFBFBDEFBFBDEFBFBDEFBFBD41EFBFBDEFBFBD42", "table 3-10: past U+10FFFF");
+    assert_streq(_lossy_hex("E180E2F09192F1BF41"), "EFBFBDEFBFBDEFBFBDEFBFBD41", "table 3-11: cut short");
+    assert_streq(_lossy_hex("F09F98"), "EFBFBD", "cut short by the end");
+    assert_streq(_lossy_hex("00C3A9EFBFBDF09F9880"), "00C3A9EFBFBDF09F9880", "NUL, é, U+FFFD and an emoji stay");
+    var clean = str_from("nothing to replace");
+    assert(_szal_utf8_lossy(clean) == clean, "text without one is the same Str");
+    assert_eq(str_len(_szal_utf8_lossy(str_from(""))), 0, "the empty text");
+    return 0;
+}
+
+# One bad byte at every offset of a 24-byte text: the scan reads eight bytes at a time.
+fn t_utf8_offsets() {
+    var d[24];
+    var bad = 0;
+    var at = 0;
+    while (at < 24) {
+        memset(&d, 97, 24);
+        store8(&d + at, 0xFF);
+        if (_szal_utf8_bad(&d, 0, 24) != at) { bad = bad + 1; }
+        if (_szal_utf8_bad(&d, at + 1, 24) != 24) { bad = bad + 1; }
+        if (_szal_utf8_bad(&d, 0, at) != at) { bad = bad + 1; }
+        at = at + 1;
+    }
+    assert_eq(bad, 0, "found at every offset");
+    assert_eq(_szal_utf8_ok(str_from("plain")), 1, "ok");
+    assert_eq(_szal_utf8_ok(str_new(&d, 24)), 0, "not ok");
+    assert_eq(_szal_utf8_ok(str_new("é", 1)), 0, "a character the text ends in is cut short, whatever follows");
+    #ifdef CYRIUS_ARCH_X86
+    # Three bytes at the end of a page with none after it.
+    var page = syscall(9, 0, 8192, 3, 0x22, 0 - 1, 0);
+    syscall(11, page + 4096, 4096);
+    memset(page + 4093, 97, 3);
+    assert_eq(_szal_utf8_bad(page + 4093, 0, 3), 3, "nothing past the text is read");
+    #endif
+    return 0;
+}
+
+fn t_build_and_parse() {
+    var d[8];
+    store32(&d, 0x6201FF61);    # a FF 01 b
+    var o = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(o, str_from("s"), bayan_json_v_str_new(str_new(&d, 4)));
+    var text = _szal_json_build(o);
+    assert(str_eq_cstr(text, "{\"s\":\"a�\\u0001b\"}"), "the byte that is no text is U+FFFD");
+    var back = bayan_json_v_parse(text);
+    assert(back != 0, "bayan reads it back");
+    # What szal wrote before 2.4.0: the byte itself.
+    var old = bayan_json_v_build(o);
+    assert(bayan_json_v_parse(old) == 0, "bayan refuses the byte itself");
+    var v = _szal_json_parse(old);
+    assert(v != 0, "szal does not");
+    assert(str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(v, "s")), "a�\x01b"), "and reads U+FFFD");
+    return 0;
+}
+
+# No memory for the text: 0, as bayan answers.
+fn t_build_refused() {
+    var o = bayan_json_v_str_new(str_from("a text of more than sixty-four bytes, which no arena of sixty-four bytes has room for"));
+    alloc_push(arena_allocator(64));
+    var text = _szal_json_build(o);
+    alloc_pop();
+    assert_eq(text, 0, "0 when the text cannot be built");
+    return 0;
+}
+
+fn t_integers() {
+    var v = bayan_json_v_parse(str_from("[7, -7, 9223372036854775807, 9223372036854775808, 18446744073709551615, 18446744073709551616, 7.0]"));
+    assert_eq(_szal_json_int(bayan_json_v_arr_get(v, 0)), 7, "7");
+    assert_eq(_szal_json_int(bayan_json_v_arr_get(v, 1)), 0 - 7, "-7");
+    assert_eq(_szal_json_int(bayan_json_v_arr_get(v, 2)), 9223372036854775807, "2^63-1");
+    assert_eq(_szal_json_int(bayan_json_v_arr_get(v, 3)), 9223372036854775807, "2^63 is the largest i64");
+    assert_eq(_szal_json_int(bayan_json_v_arr_get(v, 4)), 9223372036854775807, "u64::MAX too");
+    var ints = 0;
+    var i = 0;
+    while (i < 7) {
+        ints = ints * 2 + _szal_json_is_int(bayan_json_v_arr_get(v, i));
+        i = i + 1;
+    }
+    assert_eq(ints, 124, "2^64 and 7.0 are no integers");
+    return 0;
+}
+
+# A u64 field takes 0 or more, and a u32 field 4294967295 at most.
+fn t_unsigned() {
+    var v = bayan_json_v_parse(str_from("[0, -1, 4294967295, 4294967296, -9223372036854775808, 18446744073709551615, 7.0, \"7\", null]"));
+    var taken = 0;
+    var i = 0;
+    while (i < 9) {
+        taken = taken * 2 + _szal_json_is_u64(bayan_json_v_arr_get(v, i));
+        i = i + 1;
+    }
+    assert_eq(taken, 360, "0, 4294967295, 4294967296 and u64::MAX, and no other");
+    assert_eq(_szal_json_is_u64(0), 0, "an absent field is none");
+    assert_eq(_szal_json_u32(bayan_json_v_arr_get(v, 0)), 0, "0");
+    assert_eq(_szal_json_u32(bayan_json_v_arr_get(v, 2)), 4294967295, "u32::MAX");
+    assert_eq(_szal_json_u32(bayan_json_v_arr_get(v, 3)), 4294967295, "one more is u32::MAX");
+    assert_eq(_szal_json_u32(bayan_json_v_arr_get(v, 5)), 4294967295, "and so is u64::MAX");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("UTF-8");
+    t_utf8_counts();
+    t_utf8_lossy();
+    t_utf8_offsets();
+    test_group("JSON");
+    t_build_and_parse();
+    t_build_refused();
+    t_integers();
+    t_unsigned();
+    var rc = assert_summary();
+    return rc;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

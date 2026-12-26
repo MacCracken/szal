@@ -64,6 +64,7 @@ include "lib/fs.cyr"
 include "lib/process.cyr"
 include "src/vendor/ai-hwaccel.cyr"
 include "src/vendor/majra.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -465,4 +466,4 @@ fn main() {
 }
 
 var rc = main();
-syscall(SYS_EXIT, rc);
+sys_exit_group(rc);

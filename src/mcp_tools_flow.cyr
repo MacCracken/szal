@@ -50,7 +50,7 @@ fn _flow_create_handler(args, claims) {
         if (bayan_json_v_bool(rv) == 1) { flow = flow_with_rollback(flow); }
     }
     var tv = bayan_json_v_obj_get_by_cstr(o, "timeout_ms");
-    if (bayan_json_v_is_int(tv) == 1) { flow = flow_with_timeout(flow, bayan_json_v_int(tv)); }
+    if (_szal_json_is_u64(tv) == 1) { flow = flow_with_timeout(flow, _szal_json_int(tv)); }
 
     var steps = bayan_json_v_obj_get_by_cstr(o, "steps");
     if (bayan_json_v_is_arr(steps) == 1) {

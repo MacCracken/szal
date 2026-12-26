@@ -15,7 +15,7 @@
 # Usage: include AFTER src/mcp.cyr (+ lib/bayan, lib/str, lib/vec).
 
 # szal's version, as szal_server_info reports it. Written by scripts/version-bump.sh — do not edit.
-var SZAL_VERSION = "2.3.3";
+var SZAL_VERSION = "2.4.0";
 
 enum EngineTools {
     DEFAULT_MAX_CONCURRENCY = 16;
@@ -53,13 +53,13 @@ fn _engine_create_handler(args, claims) {
     if (o == 0) { return szal_args_error(args); }
     var mc = DEFAULT_MAX_CONCURRENCY;
     var mcv = bayan_json_v_obj_get_by_cstr(o, "max_concurrency");
-    if (bayan_json_v_is_int(mcv) == 1) { mc = bayan_json_v_int(mcv); }
+    if (_szal_json_is_u64(mcv) == 1) { mc = _szal_json_int(mcv); }
 
     var out = bayan_json_v_obj_new();
     bayan_json_v_obj_set(out, str_from("max_concurrency"), bayan_json_v_int_new(mc));
     var gtv = bayan_json_v_obj_get_by_cstr(o, "global_timeout_ms");
-    if (bayan_json_v_is_int(gtv) == 1) {
-        bayan_json_v_obj_set(out, str_from("global_timeout_ms"), bayan_json_v_int_new(bayan_json_v_int(gtv)));
+    if (_szal_json_is_u64(gtv) == 1) {
+        bayan_json_v_obj_set(out, str_from("global_timeout_ms"), bayan_json_v_int_new(_szal_json_int(gtv)));
     } else {
         bayan_json_v_obj_set(out, str_from("global_timeout_ms"), bayan_json_v_null());
     }
@@ -110,7 +110,7 @@ fn _result_inspect_handler(args, claims) {
     if (bayan_json_v_is_bool(rv) == 1) { rolled_back = bayan_json_v_bool(rv); }
     var total_ms = 0;
     var tv = bayan_json_v_obj_get_by_cstr(val, "total_duration_ms");
-    if (bayan_json_v_is_int(tv) == 1) { total_ms = bayan_json_v_int(tv); }
+    if (_szal_json_is_u64(tv) == 1) { total_ms = _szal_json_int(tv); }
 
     var step_count = 0;
     var completed = 0;

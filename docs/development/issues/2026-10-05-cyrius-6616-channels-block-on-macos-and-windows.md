@@ -22,6 +22,10 @@
 > Windows peer has neither `SYS_FUTEX` nor `FUTEX_WAKE` (`undefined variable`). So the Windows half waits on a majra
 > release that builds for Windows, not on szal; szal will not edit the vendored copy. There is no macOS host here
 > for the arm64 half. Closing condition unchanged.
+> **At szal 2.4.0 (2026-12-24, pin `cyrius = "6.7.24"`, majra 2.13.1):** the three suites pass on Linux x86_64. They
+> still do not compile for `--win`: `undefined variable 'SYS_FUTEX'`, now at `src/vendor/majra.cyr:2525` and `:2568`,
+> and majra's CHANGELOG says that Windows is no target of its. cyrius 6.7.24 changes nothing here. It waits on a
+> majra that builds for Windows, and on a macOS host for the arm64 half. Closing condition unchanged.
 
 ~~⛔ Nothing to do until cyrius 6.6.16 is tagged and out and szal's pin moves to it.~~ (done at 2.2.1)
 

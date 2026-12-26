@@ -10,10 +10,10 @@ this table is the as-written-at-M0 record):
 
 | Thing | Value | Source |
 |---|---|---|
-> **This table is the LIVE version snapshot — refreshed at 2.1.0 (2026-07-29).** Everything below
-> it (§dep mapping, the `cyrius.cyml` sketch, the per-module rows) is the **M0 design record** and
-> deliberately still quotes the M0-era pins; read it for *intent*, and take current pins from here,
-> `cyrius.cyml`, and [`state.md`](state.md).
+> **This table was last refreshed at 2.1.1 (2026-08-26).** Everything below it (§dep mapping, the
+> `cyrius.cyml` sketch, the per-module rows) is the **M0 design record** and deliberately still quotes
+> the M0-era pins; read it for *intent*, and take current pins from `cyrius.cyml` and
+> [`state.md`](state.md).
 
 | Thing | Value | Source |
 |---|---|---|
@@ -89,7 +89,7 @@ fn main() {
     return 0;
 }
 var r = main();
-syscall(60, r);          # tests/Linux convention; portable code uses sys_exit(r)
+sys_exit_group(r);       # the whole process, whatever threads still run; every target has it
 ```
 
 - Every fn returns a value; no void. Bare `return;` **works everywhere since v5.10.48**
@@ -213,8 +213,8 @@ fn stepdef_name(s) { return load64(s + STEPDEF_NAME); }
 
 - `include "lib/foo.cyr"` is **textual paste**, include-once by filename, single-pass —
   definitions must precede first use across the concatenated unit (forward fn-to-fn calls are
-  fine; the hazard is global initializers and CO-01: call-before-definition of Str/struct-ret
-  fns can miscompile — keep non-plain-i64 signatures defined before first call).
+  fine; the hazard is global initializers, and until cyrius 6.3.5 CO-01: call-before-definition of
+  Str/struct-ret fns could miscompile).
 - **Absolute and parent-traversal includes are REJECTED since v6.1.33** — all includes
   project-relative.
 - No namespaces: flat files + name prefixes (`szal_*`, `_private`). The `mod`/`use` keywords in
@@ -249,7 +249,8 @@ runner — majra's pattern. Either works; auto-discovery needs `tests/tcyr/`.)*
 
 `.tcyr` shape: includes → `alloc_init();` → `test_group("...")` → `assert/assert_eq/assert_neq/
 assert_gt/assert_streq/assert_nonnull(…, "name")` → `var r = assert_summary();` (returns FAIL
-count = exit code) → `syscall(60, r);`. Table-driven: `lib/test.cyr::test_each(cases_vec, fp)`.
+count = exit code) → `sys_exit_group(r);`. (Not `syscall(SYS_EXIT, r)`: that ends the calling thread only, and the
+process then ends with the status of its last thread, a step's worker for instance, whatever failed.) Table-driven: `lib/test.cyr::test_each(cases_vec, fp)`.
 OOM-injection: `fail_after_n_allocs(n)`.
 
 `.bcyr`: `bench_new(name)` → `bench_run(b, &fp, n)` or batch

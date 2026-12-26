@@ -13,7 +13,7 @@
 ## Target
 
 **Rust 1.2.0 → Cyrius 2.0.0.** Plain SemVer from 2.0.0 onward (majra is the precedent).
-Toolchain pinned in `cyrius.cyml` (`cyrius = "6.7.18"` at 2.3.1; 6.1.33 at M0 — history in [`state.md`](state.md)). `VERSION` is the single source of truth.
+Toolchain pinned in `cyrius.cyml` (`cyrius = "6.7.24"` at 2.4.0; 6.1.33 at M0 — history in [`state.md`](state.md)). `VERSION` is the single source of truth.
 
 ## Pre-port decisions
 
@@ -21,7 +21,7 @@ Toolchain pinned in `cyrius.cyml` (`cyrius = "6.7.18"` at 2.3.1; 6.1.33 at M0 �
 |---|----------|--------|
 | License | GPL-3.0-only (matches all Cyrius siblings; AGPL in old Cargo.toml treated as drift) | ✅ decided |
 | MD5 | hand-port RFC 1321 as `src/md5.cyr` (keeps the 54-tool MCP surface intact) | ✅ decided |
-| Timestamps | epoch-ns `i64` internal, `iso8601()` second-precision at boundaries (subsecond RFC3339 cannot round-trip) | ✅ decided |
+| Timestamps | epoch-ns `i64` internal, `iso8601()` second-precision at boundaries (subsecond RFC3339 could not round-trip; it can since cyrius 6.7.22's `rfc3339_fmt` / `rfc3339_parse`, so whether to change it is open again — parity-notes §4) | ✅ decided |
 | UUID | `{hi, lo}` i64 pair internal, RFC-4122 string only at JSON/MCP boundaries | ✅ decided |
 | SQL store | patra (stdlib) only; **postgres deferred**, prometheus passthrough dropped | ✅ decided |
 | Version | 2.0.0; keep `rust-old/` as parity oracle, retire in a 2.0.x patch | ✅ decided |
@@ -29,7 +29,8 @@ Toolchain pinned in `cyrius.cyml` (`cyrius = "6.7.18"` at 2.3.1; 6.1.33 at M0 �
 | Engine concurrency model | threads + permit-channel (bounded `chan`) + cancel tokens; cooperative cancel replaces `JoinHandle::abort()` (observable timeout/cancel delta) | ✅ decided + implemented (parallel/dag/queue verified; see parity-notes §8) |
 | Logging under threads | szal's own emit/metric/log calls stay on the MAIN thread (workers only run handlers), so sakshi is never touched cross-thread — no logging thread needed | ✅ decided + implemented |
 | Pub/sub lag semantics | majra bounded-chan drop-newest vs tokio broadcast drop-oldest — contract change | ⏳ open (M3 stream/bus) |
-| `validate_path` symlink semantics | component-walk + readlink (closest parity) vs lexical-only | ⏳ open (M3 MCP, security-relevant) |
+| `validate_path` symlink semantics | component-walk + readlink (closest parity) vs lexical-only, which 2.0.0 took: a link inside the working directory is followed out of it, for reading and writing (parity-notes §27) | ⏳ open (M3 MCP, security-relevant) |
+| `szal_http` and names | look a name up and refuse one that leads to a private address, which also stops a host from asking its own services by name, vs only the address in the URL, as Rust and 2.4.0 have it ([issue](issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md), parity-notes §23) | ⏳ open (security-relevant) |
 
 ## Milestones
 
@@ -86,7 +87,7 @@ Foundation modules (no engine, no MCP — pure data + algorithms):
 - [x] `src/vendor/majra.cyr` (M2) + `src/vendor/bote-core.cyr` ✅ (bote 2.7.5 dist, 1-symbol rename `compiled_compile`→`bote_compiled_compile`; `scripts/sync-bote.sh`; collision scan clean; 2.7.5 renamed `registry_new`→`tool_registry_new`, dissolving Q9)
 - [x] `src/mcp.cyr` **(core)** — `result_ok/ok_json/error/error_typed`, `McpErrorCode`, **`validate_path`** (lexical component-walk + CWD confinement; security), `mcp_tool_def`/`mcp_tool_new`, `register_tools[_with]` over bote-core dispatcher ✅ (`tests/szal_mcp.tcyr`, 26 — incl. traversal-rejection). The 54-tool `all_tools()` aggregator lands with the tool files.
 - [x] `src/mcp_pool.cyr` + `src/mcp_tenant.cyr` ✅ (2026-06-13) — `NetworkPool` (3 majra ratelimit buckets: HTTP/DNS/port) + `TenantRegistry`/quota/tool-access (mutex map, permissive-unknown). First functional use of majra `ratelimit_*`. `tests/szal_mcp_pool_tenant.tcyr` (32 — burst exhaustion, refill, serde). lint/fmt/doc clean.
-- [x] `src/mcp_tools_*.cyr` (15 files, **54 tools — ALL DONE** ✅ 2026-06-13): encoding (§12), hash (§13), system (§14), json (§15), template (§16), conversion (§17), math (§18), state, step, flow (§19), engine (§20), file (§21), process (§22), git, net (§23). Each group `szal_*`-named with per-group tests; `mcp_tools_net.cyr` defines `all_tools()` (all 15 groups, mod.rs order) + `szal_register_tools()`. Full-stack test asserts all 54 register; `main()` registers all 54 at startup. Security guards (validate_path, no-shell exec + path reject, validate_git_ref, is_safe_url SSRF + pool() rate limits) all ported + tested. **M3 MCP surface complete.** Security checks (SSRF guard, git-ref validation, path confinement, size/count caps) must not regress; each tool is a `mcp_tool_new(mcp_tool_def(...), &handler)` pair, aggregated by `all_tools()` + `szal_register_tools()` in the last tool file. Handler pattern + traps captured in state.md.
+- [x] `src/mcp_tools_*.cyr` (15 files, **54 tools — ALL DONE** ✅ 2026-06-13): encoding (§12), hash (§13), system (§14), json (§15), template (§16), conversion (§17), math (§18), state, step, flow (§19), engine (§20), file (§21), process (§22), git, net (§23). Each group `szal_*`-named with per-group tests; `mcp_tools_net.cyr` defines `all_tools()` (all 15 groups, mod.rs order) + `szal_register_tools()`. Full-stack test asserts all 54 register; `main()` registers all 54 at startup. Security guards (validate_path, no-shell exec + path reject, validate_git_ref, is_safe_url SSRF + pool() rate limits) all ported + tested (the host check is stricter than Rust's since 2.4.0: parity-notes §23). **M3 MCP surface complete.** Security checks (SSRF guard, git-ref validation, path confinement, size/count caps) must not regress; each tool is a `mcp_tool_new(mcp_tool_def(...), &handler)` pair, aggregated by `all_tools()` + `szal_register_tools()` in the last tool file. Handler pattern + traps captured in state.md.
 - [x] MCP core test suite (`tests/szal_mcp.tcyr`) — result builders, error codes, validate_path traversal security, dispatcher registration ✅; per-tool security tests land with the tool files
 
 ### M4 — Verification
@@ -101,12 +102,12 @@ Foundation modules (no engine, no MCP — pure data + algorithms):
 
 > Docs rewrite is being done alongside M1 (this session) — see the Documentation task.
 
-- [ ] README, CLAUDE.md, CHANGELOG (2.0.0 crossover entry), CONTRIBUTING, SECURITY rewritten for Cyrius
+- [ ] README (✅ 2.4.0), CLAUDE.md, CHANGELOG (2.0.0 crossover entry), CONTRIBUTING, SECURITY rewritten for Cyrius
 - [ ] `docs/architecture/overview.md`, `docs/guides/getting-started.md`, 5 examples ported
 - [ ] NEW: `docs/adr/0003-port-from-rust-to-cyrius.md` (0002 went to the 2.2.0 namespace decision), `DEPS-PATTERN.md`, `docs/development/semver.md`, `docs/cyrius-feedback.md`
 - [ ] `.github/workflows/{ci,release}.yml` (bote/majra 6.x model); `Makefile`/`scripts` → cyrius CLI
-- [ ] `dist/szal.cyr` + `dist/szal-core.cyr` committed (the consumer profile `dist/szal-mcp.cyr` shipped at 2.2.0; the full profiles need majra / ai-hwaccel declared, because the engine names their enum constants and `cyrius distlib`'s standalone compile check refuses undefined constants). `cyrius.lock`: `cyrius deps` writes none for szal's zero-git-dep tree (checked at 6.6.6)
-- [ ] zugot `marketplace/szal.cyml` rewritten on the Cyrius shape
+- [ ] `dist/szal.cyr` + `dist/szal-core.cyr` committed (the consumer profile `dist/szal-mcp.cyr` shipped at 2.2.0; the full profiles need majra / ai-hwaccel declared, because the engine names their enum constants and `cyrius distlib`'s standalone compile check refuses undefined constants). Checked again on cyrius 6.7.24: still refused, by design. (`cyrius.lock` is committed; from cyrius 6.6.20 `cyrius build` writes it)
+- [x] zugot `marketplace/szal.cyml` rewritten on the Cyrius shape ✅ (seen at 2.4.0: its recipe installs szal 2.3.3)
 - [ ] Tag `2.0.0` (release workflow asserts tag == VERSION)
 
 ## Deferred (post-2.0.0)
@@ -123,9 +124,9 @@ Foundation modules (no engine, no MCP — pure data + algorithms):
 ## Consumer contract
 
 - **The rule (ADR 0002):** szal owns its namespace. Anything a consumer links is `szal_`/`SZAL_`-prefixed or checked by `scripts/scan-collisions.sh --consumer`, and the libraries szal vendors stay byte-identical to their releases — so szal compiles against the same files its consumers vendor. Never export bare `mcp_*` (daimon owns that prefix).
-- **hoosh** (Cyrius gateway): **`dist/szal-mcp.cyr`** (2.2.0) was built for it — the 54 MCP tools, registered into hoosh's own dispatcher with `szal_register_into`; acceptance passes against hoosh 2.7.1 (`scripts/consumer-check.sh ../hoosh`). Vendoring it and calling `szal_register_into` from `mcp_init` is hoosh's side, on its roadmap.
+- **hoosh** (Cyrius gateway): vendors **`dist/szal-mcp.cyr`** since its 2.12.1 — the 54 MCP tools, registered into hoosh's own dispatcher. `scripts/consumer-check.sh ../hoosh` passes against hoosh 3.0.2 with the 2.4.0 bundle in place of its 2.3.3 copy.
 - **daimon** (Cyrius): no szal dep today; `dist/szal-mcp.cyr` is the same shape it would take.
-- **AgnosAI**: consumes the Rust crate until its own port — no Cyrius contract yet.
+- **AgnosAI** (a Cyrius repo now): no szal dep today — no Cyrius contract yet.
 - **sutra**, **samay**: planned consumers of `dist/szal.cyr` (the full engine bundle, M5).
 - **secureyeoman** (stays Rust): pins `szal = "1.0"` — the Rust repo/tags must remain intact.
 

@@ -20,6 +20,7 @@ include "lib/fnptr.cyr"
 include "lib/assert.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/uuid.cyr"
 include "src/step.cyr"
@@ -216,9 +217,33 @@ fn main() {
     }
     assert(is_ok(flow_validate(fan)), "fanout dag validates");
 
+    test_group("flow_from_json — u64 timeout, and a name that is not UTF-8");
+    var wide = flow_from_json(str_from("{\"name\":\"w\",\"mode\":\"Sequential\",\"steps\":[],\"timeout_ms\":18446744073709551615}"));
+    assert(wide != 0, "parses");
+    assert_eq(flow_timeout_present(wide), 1, "timeout_ms is there");
+    assert_eq(flow_timeout_ms(wide), STEP_I64_MAX, "u64::MAX -> no limit");
+    var nf = flow_new(str_from("caf\xE9"), FLOW_SEQUENTIAL);
+    flow_add_step(nf, step_new(str_from("\xFFstep")));
+    var nfjson = flow_to_json(nf);
+    assert(bayan_json_v_parse(nfjson) != 0, "any JSON reader takes the text");
+    assert(str_contains(nfjson, str_from("\"name\":\"caf\xEF\xBF\xBD\"")), "U+FFFD is in it");
+    var nb = flow_from_json(nfjson);
+    assert(nb != 0, "round-trip parses");
+    assert(str_eq_cstr(flow_name(nb), "caf�"), "the name");
+    assert_eq(flow_steps_len(nb), 1, "keeps its step");
+    assert(str_eq_cstr(step_name(flow_step_at(nb, 0)), "�step"), "and the step's name");
+    # Written by szal before 2.4.0, the byte itself:
+    var older = flow_from_json(str_from("{\"name\":\"caf\xE9\",\"mode\":\"Dag\",\"steps\":[],\"version\":18446744073709551615}"));
+    assert(older != 0, "an older flow still reads");
+    assert(str_eq_cstr(flow_name(older), "caf\xEF\xBF\xBD"), "with U+FFFD for the byte");
+    assert_eq(flow_version(older), 4294967295, "version, a u32, u64::MAX -> u32::MAX");
+    var neg = flow_from_json(str_from("{\"name\":\"n\",\"mode\":\"Dag\",\"steps\":[],\"timeout_ms\":-1,\"version\":-1}"));
+    assert_eq(flow_timeout_present(neg), 0, "timeout_ms -1 -> none");
+    assert_eq(flow_version(neg), 1, "version -1 -> the default, 1");
+
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

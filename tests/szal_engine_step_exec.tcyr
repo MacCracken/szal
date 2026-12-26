@@ -25,6 +25,7 @@ include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "lib/thread.cyr"
 include "src/vendor/majra.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -78,6 +79,14 @@ fn _ctx_for(handler_fp) {
     var esink = cb_new(&_count_ev, 0);
     var flow = flow_ctx_new(str_from("flow"), 0, 0);
     return exec_ctx_new(handler, esink, flow, 0, 0, 0, szal_condition_cache_new());
+}
+
+# `step` completes at its first attempt.
+fn _runs_once(step, what) {
+    var r = execute_step_with_handler(step, _ctx_for(&_ok_handler));
+    assert_eq(step_result_status(r), STATUS_COMPLETED, what);
+    assert_eq(step_result_attempts(r), 1, what);
+    return 0;
 }
 
 fn main() {
@@ -145,9 +154,27 @@ fn main() {
     assert_eq(_ev_failed, 2, "timeout emits step_failed twice (in-branch + final), per Rust");
     assert_eq(_ev_completed, 0, "no completion");
 
+    # A step runs once at least, whatever max_retries is, and a timeout that ends past i64 is no
+    # timeout that has passed. Through 2.3.3 the sums wrapped: the first four never ran.
+    test_group("numbers at the ends of i64");
+    var most = step_from_json(str_from("{\"name\":\"m\",\"max_retries\":18446744073709551615}"));
+    _runs_once(most, "max_retries u64::MAX, from JSON");
+    _runs_once(step_with_retries(step_new(str_from("a")), STEP_I64_MAX, 1), "max_retries, the largest i64");
+    _runs_once(step_with_retries(step_new(str_from("a")), 0 - 1, 1), "max_retries -1");
+    _runs_once(step_with_retries(step_new(str_from("a")), 0 - STEP_I64_MAX - 1, 1), "max_retries, the smallest i64");
+    _runs_once(step_with_timeout(step_new(str_from("a")), STEP_I64_MAX - 1), "timeout_ms just below the largest i64");
+    _runs_once(step_with_timeout(step_new(str_from("a")), STEP_I64_MAX), "timeout_ms, the largest i64");
+    _fail_budget = 2;
+    var many = step_with_retries(step_new(str_from("flaky")), STEP_I64_MAX, 1);
+    assert_eq(step_result_attempts(execute_step_with_handler(many, _ctx_for(&_flaky_handler))), 3, "and it is retried");
+    var none = step_with_retries(step_new(str_from("boom")), 0 - 1, 1);
+    var rn = execute_step_with_handler(none, _ctx_for(&_fail_handler));
+    assert_eq(step_result_attempts(rn), 1, "one attempt with max_retries -1");
+    assert(str_eq_cstr(step_result_error(rn), "boom"), "with the handler's own error");
+
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

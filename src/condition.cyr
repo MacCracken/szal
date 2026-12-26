@@ -524,9 +524,9 @@ fn _cond_values_equal(a, b) {
     return 0;
 }
 
-# True if v is a JSON number (int or float tag). Internal.
+# True if v is a JSON number (an integer, one past i64 included, or a float). Internal.
 fn _cond_is_number(v) {
-    if (bayan_json_v_is_int(v) == 1) { return 1; }
+    if (_szal_json_is_int(v) == 1) { return 1; }
     if (bayan_json_v_is_float(v) == 1) { return 1; }
     return 0;
 }

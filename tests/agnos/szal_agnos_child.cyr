@@ -2,6 +2,8 @@
 # /bin/szhelper by scripts/agnos-smoke.sh. argv[0] is the path the kernel opened.
 #   szhelper child <code> [args...]  -> stdout "SZH-OUT argc=<n> [<a>]...", stderr "SZH-ERR", exit <code>
 #   szhelper big <n>                  -> <n> bytes 'o' on stdout and <n> bytes 'e' on stderr, exit 3
+#   szhelper stdin <any>              -> reads fd 0 to EOF, stdout "SZH-IN <bytes>", exit 0
+#   szhelper pwd <any>                -> its working directory on stdout, exit 0
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/alloc.cyr"
@@ -33,6 +35,21 @@ fn agc_main() {
         left = n;
         while (left > 0) { var k2 = left; if (k2 > 512) { k2 = 512; } sys_write(2, blk, k2); left = left - k2; }
         return 3;
+    }
+    if (streq(role, "stdin") == 1) {
+        var bytes = alloc(64);
+        var total = 0;
+        var got = sys_read(0, bytes, 64);
+        while (got > 0) { total = total + got; got = sys_read(0, bytes, 64); }
+        agc_put(1, "SZH-IN ");
+        agc_dec(1, total);
+        return 0;
+    }
+    if (streq(role, "pwd") == 1) {
+        var dir = alloc(256);
+        if (sys_getcwd(dir, 256) <= 0) { return 91; }
+        agc_put(1, dir);
+        return 0;
     }
     agc_put(1, "SZH-OUT argc=");
     agc_dec(1, argc());

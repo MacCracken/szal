@@ -76,12 +76,15 @@ bad()  { echo "  FAIL: $1"; fail=$((fail + 1)); }
 want() { if strings "$LOG" | grep -qF -- "$1"; then ok; else bad "missing: $1"; fi; }
 deny() { if strings "$LOG" | grep -qE -- "$1"; then bad "$2"; else ok; fi; }
 for c in register tools-54 exec-runs exec-exit-code exec-stdout-argv exec-stderr exec-success-false \
-         exec-success-true exec-both-pipes-past-the-ring exec-not-found exec-path-refused exec-cwd-refused \
+         exec-success-true exec-both-pipes-past-the-ring exec-not-found exec-path-refused exec-stdin-eof \
          exec-17-args-refused exec-after-refusal which-found which-missing which-path-form pid system-info \
-         cwd-fails-closed file-read-fails-closed uuid; do
+         cwd-root root-refuses cwd-etc file-read file-read-outside file-read-nul sha256-file file-stat \
+         exists-dir exists-absent file-write file-append dir-list dir-list-refused exec-cwd exec-cwd-back \
+         exec-cwd-gone exec-after-cwd-gone exec-cwd-outside exec-home-gone uuid; do
     want "SZX-OK $c "
 done
 if strings "$LOG" | grep -qE "SZX-DONE pass=[0-9]+ fail=0"; then ok; else bad "SZX-DONE with fail=0"; fi
+want "SZH-OUT argc=4 [own-child]"
 want "SZX-EXIT 0"
 want "kybernet: shell exited"
 deny "SZX-FAIL" "a SZX-FAIL line"

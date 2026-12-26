@@ -19,6 +19,7 @@ include "lib/fnptr.cyr"
 include "lib/assert.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/uuid.cyr"
 include "src/step.cyr"
@@ -121,9 +122,30 @@ fn main() {
     assert_eq(flow_result_steps_len(eb), 0, "empty round-trip no steps");
     assert_eq(flow_result_completed_count(eb), 0, "empty completed_count 0");
 
+    test_group("flow_result — a step error that is not UTF-8");
+    var bad = szal_step_result_new(3, 4, STATUS_FAILED, bayan_json_v_null(), 5, 1);
+    step_result_set_error(bad, str_from("\xC3("));
+    var rf = flow_result_new(str_from("caf\xE9"), 5, 0, 0);
+    flow_result_add_step(rf, bad);
+    var rfjson = flow_result_to_json(rf);
+    assert(bayan_json_v_parse(rfjson) != 0, "any JSON reader takes the text");
+    assert_eq(contains_cstr(rfjson, "\"flow_name\":\"caf\xEF\xBF\xBD\""), 1, "U+FFFD in the flow's name");
+    assert_eq(contains_cstr(rfjson, "\"error\":\"\xEF\xBF\xBD(\""), 1, "and in the step's error");
+    var rb = flow_result_from_json(rfjson);
+    assert(rb != 0, "round-trip parses");
+    assert_eq(flow_result_failed_count(rb), 1, "keeps the failed step");
+    assert(str_eq_cstr(step_result_error(flow_result_step_at(rb, 0)), "�("), "with U+FFFD for the byte");
+    # Written by szal before 2.4.0, the byte itself:
+    var old = flow_result_from_json(str_from("{\"flow_name\":\"caf\xE9\",\"steps\":[],\"total_duration_ms\":18446744073709551615,\"success\":true,\"rolled_back\":false}"));
+    assert(old != 0, "an older result still reads");
+    assert(str_eq_cstr(flow_result_flow_name(old), "caf\xEF\xBF\xBD"), "with U+FFFD for the byte");
+    assert_eq(flow_result_total_duration_ms(old), 9223372036854775807, "a u64 past i64 is the largest i64");
+    var neg = flow_result_from_json(str_from("{\"flow_name\":\"n\",\"steps\":[],\"total_duration_ms\":-1}"));
+    assert_eq(flow_result_total_duration_ms(neg), 0, "-1 is no u64: 0");
+
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

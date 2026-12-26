@@ -5,10 +5,8 @@
 # string's cstr). The group is collected by `szal_encoding_tools()` (a fresh vec), aggregated
 # into szal_all_tools() by the final tools file.
 #
-# PARITY NOTE (base64 decode): bayan's base64_decode does not surface decode errors and does not
-# UTF-8-validate, so the Rust MCP_INTERNAL "base64 decode error"/"not valid UTF-8" branches cannot be
-# reproduced — invalid input yields best-effort bytes rather than a typed error. The encode and
-# valid-decode paths are exact. Recorded in docs/development/parity-notes.md.
+# szal_base64 decode answers input that is not base64, and bytes that are not UTF-8, with Rust's typed
+# errors (2.4.0); the reason in the first is bayan's text (docs/development/parity-notes.md §12).
 #
 # Usage: include AFTER src/uuid.cyr + src/mcp.cyr (+ lib/bayan for base64/json, lib/str, lib/vec).
 
@@ -31,18 +29,12 @@ fn _uuid_handler(args, claims) {
     if (o == 0) { return szal_args_error(args); }
     var count = 1;
     var cv = bayan_json_v_obj_get_by_cstr(o, "count");
-    if (bayan_json_v_is_int(cv) == 1) {
-        var c = bayan_json_v_int(cv);
-        if (c >= 0) { count = c; }
-    }
+    if (_szal_json_is_u64(cv) == 1) { count = _szal_json_int(cv); }
     if (count > MAX_UUID_COUNT) { count = MAX_UUID_COUNT; }
 
     if (count == 1) {
         var hi, lo = szal_uuid_generate();
-        # CO-01: bind the cstr before str_from (cstr-returning helper as sole call arg miscompiles).
-        var one_c = uuid_to_cstr(hi, lo);
-        var one = str_from(one_c);
-        var r = szal_result_ok(one);
+        var r = szal_result_ok(str_from(uuid_to_cstr(hi, lo)));
         return str_data(r);
     }
 
@@ -82,9 +74,20 @@ fn _base64_handler(args, claims) {
         return str_data(re);
     }
     if (streq(op, "decode") == 1) {
-        # base64_decode returns a {ptr, len} pair (raw bytes may contain NULs) — build a Str by length.
+        # A {ptr, len} pair (the bytes may contain NULs), or 0 for input that is not base64.
         var dec = base64_decode(str_data(input), str_len(input));
+        if (dec == 0) {
+            var db = str_builder_new();
+            str_builder_add_cstr(db, "base64 decode error: ");
+            str_builder_add_cstr(db, bayan_base64_last_error());
+            var de = szal_result_error_typed(SZAL_MCP_INTERNAL, str_builder_build(db));
+            return str_data(de);
+        }
         var ds = str_new(load64(dec), load64(dec + 8));
+        if (_szal_utf8_ok(ds) == 0) {
+            var du = szal_result_error_typed(SZAL_MCP_INTERNAL, str_from("decoded bytes are not valid UTF-8"));
+            return str_data(du);
+        }
         var rd = szal_result_ok(ds);
         return str_data(rd);
     }

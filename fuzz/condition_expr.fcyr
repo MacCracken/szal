@@ -57,6 +57,7 @@ include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -94,10 +95,8 @@ fn fz_paren(e) { return fz_cat3("(", e, ")"); }
 # ---------------------------------------------------------------------------
 # The evaluation context
 # ---------------------------------------------------------------------------
-# Built with the bayan json_v CONSTRUCTORS rather than bayan_json_v_parse: parsing is a known
-# miscompile hazard when bayan is linked alongside the szal modules (see the project memo on
-# routing every parse through a helper), and building the tree directly removes the hazard from
-# a harness whose whole job is to be trustworthy.
+# Built with the bayan json_v CONSTRUCTORS rather than bayan_json_v_parse, so that the harness does
+# not depend on the parser it is not testing.
 #
 # Shape mirrors what the engine actually feeds cond_evaluate — a `steps` map of step outcomes —
 # plus an `env` object that covers every json_v type the evaluator special-cases: string, int,
@@ -268,10 +267,7 @@ fn fz_gen_expr(depth) {
 # ---------------------------------------------------------------------------
 # Evaluation plumbing
 # ---------------------------------------------------------------------------
-# Every evaluation goes through these two helpers rather than calling cond_evaluate inline. That
-# is a hard requirement, not a style choice: with lib/bayan.cyr linked alongside the szal modules,
-# calling into the bayan-touching path directly from a large fn miscompiles the argument register
-# on this toolchain (the CO-01 family). A one-line helper is the documented workaround.
+# Every evaluation goes through these two helpers, which fold a Result into one number.
 
 # Evaluate `e` (cstr). Returns 1 (true), 0 (false), or (0 - 1) if it failed to compile.
 fn fz_eval(e) {
@@ -688,4 +684,4 @@ fn main() {
 }
 
 var rc = main();
-syscall(60, rc);
+sys_exit_group(rc);

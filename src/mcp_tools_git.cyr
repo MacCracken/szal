@@ -3,7 +3,8 @@
 #
 # SECURITY: every ref/file argument that could be attacker-controlled is checked against option
 # injection — validate_git_ref rejects a leading `-` (so a value can't masquerade as a git flag);
-# git_blame additionally rejects `..` in the file. All git invocations go through the no-shell
+# git_blame additionally rejects `..` in the file. A NUL byte in any argument is refused
+# (_mcp_args_nul). All git invocations go through the no-shell
 # fork/exec from mcp_tools_process (_proc_run) — `git <subcommand> …`, never a shell. Do NOT regress.
 #
 # Reuses mcp_tools_process._proc_run / _proc_trim_end. As in Rust, the `path` arg sets git's cwd
@@ -23,8 +24,8 @@ fn _git_parse_args(args) {
 
 # Run `git` with the cstr argv `argv` in `cwd_c` (0 = inherit). Returns { ok@0, output Str@8 }:
 # ok=1 + trimmed stdout on exit 0; ok=0 + trimmed stderr on failure; ok=0 + "git not available" if
-# git is missing; ok=0 + the reason when it was found but not started (agnos: a refused spawn, or a
-# `path`, since no working directory can be set there). Mirrors git_cmd (git_tools.rs 22-35).
+# git is missing; ok=0 + the reason when it was found but not started, as for a `path` that cannot be
+# entered. Mirrors git_cmd (git_tools.rs 22-35).
 fn _git_cmd(argv, cwd_c) {
     var res = _proc_run(argv, cwd_c);
     var out = alloc(16);
@@ -35,7 +36,7 @@ fn _git_cmd(argv, cwd_c) {
     }
     if (load64(res + 24) != 1) {
         store64(out, 0);
-        store64(out + 8, str_from(load64(res + 32)));
+        store64(out + 8, str_cat(str_from("git could not be started: "), str_from(load64(res + 32))));
         return out;
     }
     if (load64(res) == 0) {
@@ -70,6 +71,7 @@ fn _git_cwd(o) {
 fn _git_status_handler(args, claims) {
     var o = _git_parse_args(args);
     if (o == 0) { return szal_args_error(args); }
+    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
     var cwd = _git_cwd(o);
 
     var ba = vec_new();
@@ -151,13 +153,11 @@ fn _git_split6(line) {
 fn _git_log_handler(args, claims) {
     var o = _git_parse_args(args);
     if (o == 0) { return szal_args_error(args); }
+    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
     var cwd = _git_cwd(o);
     var count = DEFAULT_LOG_COUNT;
     var cv = bayan_json_v_obj_get_by_cstr(o, "count");
-    if (bayan_json_v_is_int(cv) == 1) {
-        var c = bayan_json_v_int(cv);
-        if (c >= 0) { count = c; }
-    }
+    if (_szal_json_is_u64(cv) == 1) { count = _szal_json_int(cv); }
     if (count > MAX_LOG_COUNT) { count = MAX_LOG_COUNT; }
 
     var cb = str_builder_new();
@@ -203,6 +203,7 @@ fn _git_log_handler(args, claims) {
 fn _git_diff_handler(args, claims) {
     var o = _git_parse_args(args);
     if (o == 0) { return szal_args_error(args); }
+    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
     var cwd = _git_cwd(o);
 
     var da = vec_new();
@@ -260,6 +261,7 @@ fn _git_ref_msg(s) {
 fn _git_branch_handler(args, claims) {
     var o = _git_parse_args(args);
     if (o == 0) { return szal_args_error(args); }
+    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
     var cwd = _git_cwd(o);
     var all = 0;
     var av = bayan_json_v_obj_get_by_cstr(o, "all");
@@ -312,6 +314,7 @@ fn _git_branch_handler(args, claims) {
 fn _git_blame_handler(args, claims) {
     var o = _git_parse_args(args);
     if (o == 0) { return szal_args_error(args); }
+    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
     var fv = bayan_json_v_obj_get_by_cstr(o, "file");
     if (bayan_json_v_is_str(fv) == 0) {
         var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: file"));

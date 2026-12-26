@@ -1,7 +1,10 @@
 # szal_mcp_tools_process.tcyr — process MCP tools (mcp_tools_process.cyr): szal_exec, szal_pid, szal_which.
 #
 # Ports rust-old/src/mcp/tools/process_tools.rs tests (exec echo/false/nonexistent, pid, which
-# found/not-found, path-traversal + absolute-path rejection) + registration.
+# found/not-found, path-traversal + absolute-path rejection) + registration. The rest is szal's own
+# (2.4.0): what a program started from a host with open descriptors, a blocked signal mask and its own
+# stdin is given, how a program that never started or that a signal ended is reported, and both
+# streams past the pipe's 64 KiB.
 #
 #   cyrius build --strict --no-deps tests/szal_mcp_tools_process.tcyr build/test_mcp_tools_process
 #   ./build/test_mcp_tools_process
@@ -24,6 +27,7 @@ include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_process.cyr"
 
@@ -89,6 +93,549 @@ fn t_exec_missing() {
     return 0;
 }
 
+# --- what the program is given (2.4.0) ---
+#
+# This suite is the host. Before each run it takes on the state a server has, and the program looks at
+# itself through /proc/self.
+
+# The `stdout` / `stderr` of a szal_exec answer, and its exit code.
+fn _exec_out(r) { return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(bayan_json_v_parse(_result_text(r)), "stdout")); }
+fn _exec_err(r) { return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(bayan_json_v_parse(_result_text(r)), "stderr")); }
+fn _exec_code(r) { return bayan_json_v_int(bayan_json_v_obj_get_by_cstr(bayan_json_v_parse(_result_text(r)), "exit_code")); }
+fn _exec_ok(r) { return bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(bayan_json_v_parse(_result_text(r)), "success")); }
+fn _sh(script) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"command\": \"sh\", \"args\": [\"-c\", \"");
+    str_builder_add_cstr(sb, script);
+    str_builder_add_cstr(sb, "\"]}");
+    return _call(&_exec_handler, str_cstr(str_builder_build(sb)));
+}
+
+# Run `fp` in a forked child and return the exit code it returned, so it may close or exhaust what the
+# suite itself needs.
+fn _forked(fp) {
+    var pid = sys_fork();
+    if (pid == 0) { sys_exit_group(fncall0(fp)); }
+    var st[8];
+    store64(&st, 0);
+    sys_waitpid(pid, &st, 0);
+    return WEXITSTATUS(load32(&st));
+}
+
+# The host's stdin holds text; the program's is /dev/null and reads as empty.
+fn t_child_stdin() {
+    var keep = sys_fcntl(0, F_DUPFD, 10);
+    var fds[8];
+    sys_pipe(&fds);
+    sys_write(load32(&fds + 4), "for the host", 12);
+    sys_close(load32(&fds + 4));
+    sys_dup2(load32(&fds), 0);
+    sys_close(load32(&fds));
+    var cat = _call(&_exec_handler, "{\"command\": \"cat\"}");
+    var link = _call(&_exec_handler, "{\"command\": \"readlink\", \"args\": [\"/proc/self/fd/0\"]}");
+    var buf[16];
+    var left = sys_read(0, &buf, 16);
+    if (keep >= 0) { sys_dup2(keep, 0); sys_close(keep); } else { sys_close(0); }
+    assert_eq(_exec_code(cat), 0, "cat ends by itself");
+    assert_eq(str_len(_exec_out(cat)), 0, "it reads nothing");
+    assert_eq(left, 12, "the host's input is still the host's");
+    assert(str_eq_cstr(_exec_out(link), "/dev/null\n"), "stdin is /dev/null");
+    return 0;
+}
+
+# 1 when descriptor `fd` is open in this process.
+fn _fd_open(fd) {
+    if (sys_fcntl(fd, F_GETFD, 0) >= 0) { return 1; }
+    return 0;
+}
+
+# The exit code of `readlink /proc/self/fd/<fd>` run by szal_exec: 0 when the program has `fd` open.
+fn _program_fd(fd) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"command\": \"readlink\", \"args\": [\"/proc/self/fd/");
+    str_builder_add_int(sb, fd);
+    str_builder_add_cstr(sb, "\"]}");
+    return _exec_code(_call(&_exec_handler, str_cstr(str_builder_build(sb))));
+}
+
+# A file, a socket and a high descriptor the host holds are not open in the program; its own three are.
+fn t_child_descriptors() {
+    var f = sys_open("/dev/zero", O_RDONLY, 0);
+    var pair[8];
+    sys_socketpair(1, 1, 0, &pair);
+    var high = sys_fcntl(f, F_DUPFD, 200);
+    assert(f >= 3 && high >= 200, "the host holds them");
+    assert_eq(_program_fd(0), 0, "0 is open");
+    assert_eq(_program_fd(1), 0, "1 is open");
+    assert_eq(_program_fd(2), 0, "2 is open");
+    assert_eq(_program_fd(3), 1, "3, the start pipe, is not");
+    assert_eq(_program_fd(f), 1, "a file is not");
+    assert_eq(_program_fd(load32(&pair)), 1, "a socket is not");
+    assert_eq(_program_fd(load32(&pair + 4)), 1, "nor its peer");
+    assert_eq(_program_fd(high), 1, "a high descriptor is not");
+    assert(_fd_open(f) == 1 && _fd_open(high) == 1, "the host keeps its own");
+    sys_close(high);
+    sys_close(f);
+    sys_close(load32(&pair));
+    sys_close(load32(&pair + 4));
+    return 0;
+}
+
+# The low 16 bits of the hex mask after `field` in a /proc/self/status text.
+fn _status_mask(text, field) {
+    var at = str_index_of_cstr(text, field) + strlen(field);
+    var v = 0;
+    var i = at;
+    while (i < str_len(text)) {
+        var c = load8(str_data(text) + i);
+        i = i + 1;
+        if (c == 10) { return v & 0xFFFF; }
+        if (c >= 48 && c <= 57) { v = v * 16 + c - 48; }
+        elif (c >= 97 && c <= 102) { v = v * 16 + c - 87; }
+    }
+    return 0 - 1;
+}
+
+# A host that blocks SIGHUP, SIGINT and SIGTERM and ignores SIGPIPE and SIGHUP, as a server does: the
+# program has nothing blocked and SIGPIPE at its default. The ignored SIGHUP stays, as under nohup.
+fn t_child_signals() {
+    var before[8];
+    var block[8];
+    store64(&block, 1 | 2 | 0x4000);
+    sys_sigprocmask(SIG_BLOCK, &block, &before);
+    signal_ignore(SIGPIPE);
+    signal_ignore(1);
+    var r = _call(&_exec_handler, "{\"command\": \"cat\", \"args\": [\"/proc/self/status\"]}");
+    var mine[8];
+    sys_sigprocmask(SIG_SETMASK, &before, &mine);
+    signal_default(SIGPIPE);
+    signal_default(1);
+    var text = _exec_out(r);
+    assert_eq(_status_mask(text, "SigBlk:"), 0, "nothing is blocked");
+    var ign = _status_mask(text, "SigIgn:");
+    assert_eq(ign & 0x1000, 0, "SIGPIPE is not ignored");
+    assert_eq(ign & 1, 1, "an ignored SIGHUP still is");
+    assert_eq(load64(&mine) & 0x4003, 0x4003, "the host's mask is unchanged");
+    return 0;
+}
+
+# A host running with some of the descriptors 0, 1 and 2 closed (bits 0 to 2 of _closed): pipe(2) hands
+# those numbers out. Bit 3: it ignores SIGCHLD as well, so there is a fourth pipe.
+var _closed = 0;
+fn _closed_stdio() {
+    if (_closed > 7) { signal_ignore(SIGCHLD); }
+    if ((_closed & 1) != 0) { sys_close(0); }
+    if ((_closed & 2) != 0) { sys_close(1); }
+    if ((_closed & 4) != 0) { sys_close(2); }
+    var r = _sh("echo out; echo err >&2; exit 4");
+    if (_exec_code(r) != 4) { return 1; }
+    if (str_eq_cstr(_exec_out(r), "out\n") == 0) { return 2; }
+    if (str_eq_cstr(_exec_err(r), "err\n") == 0) { return 3; }
+    return 0;
+}
+fn t_host_without_stdio() {
+    var bad = 0;
+    _closed = 1;
+    while (_closed < 16) {
+        if (_forked(&_closed_stdio) != 0) { bad = bad + 1; }
+        _closed = _closed + 1;
+    }
+    assert_eq(bad, 0, "each of the seven ways to have 0, 1 or 2 closed, and all eight with SIGCHLD ignored");
+    return 0;
+}
+
+# close_range, the /proc/self/fd walk and the counted loop close the same descriptors: every one from
+# `low` up and none below. Each in a process of its own.
+fn _close_with(fp) {
+    # Every number under 6 is taken, so the walk's own descriptor is among those it lists.
+    var f = sys_open("/dev/zero", O_RDONLY, 0);
+    sys_dup2(f, 3);
+    sys_dup2(f, 4);
+    sys_dup2(f, 5);
+    sys_dup2(f, 6);
+    sys_dup2(f, 7);
+    var high = sys_fcntl(f, F_DUPFD, 300);
+    if (high != 300) { return 9; }
+    if (fncall1(fp, 6) != 0) { return 1; }
+    if (_fd_open(6) == 1) { return 2; }
+    if (_fd_open(7) == 1) { return 3; }
+    if (_fd_open(high) == 1) { return 4; }
+    if (_fd_open(5) == 0) { return 5; }
+    if (_fd_open(1) == 0) { return 6; }
+    # 200 more, so the walk needs more than one read of the directory.
+    var i = 0;
+    while (i < 200) {
+        sys_fcntl(5, F_DUPFD, 6);
+        i = i + 1;
+    }
+    if (_fd_open(205) == 0) { return 9; }
+    if (fncall1(fp, 6) != 0) { return 1; }
+    i = 6;
+    while (i < 210) {
+        if (_fd_open(i) == 1) { return 7; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn _close_from_case() { return _close_with(&_proc_close_from); }
+fn _close_listed_case() { return _close_with(&_proc_close_listed); }
+fn _close_counted_case() { return _close_with(&_proc_close_counted); }
+fn t_close_from() {
+    assert_eq(_forked(&_close_from_case), 0, "close_range");
+    assert_eq(_forked(&_close_listed_case), 0, "the /proc/self/fd walk");
+    assert_eq(_forked(&_close_counted_case), 0, "the counted loop");
+    return 0;
+}
+
+# --- a program that did not start ---
+
+# The program starts in `cwd`; one that cannot be entered is an error, never a run in the host's own.
+fn t_exec_cwd() {
+    var r = _call(&_exec_handler, "{\"command\": \"pwd\", \"cwd\": \"src\"}");
+    assert(str_ends_with(_exec_out(r), str_from("/src\n")), "runs in cwd");
+    var gone = _call(&_exec_handler, "{\"command\": \"pwd\", \"cwd\": \"no_such_directory\"}");
+    assert(str_contains(gone, str_from("\"isError\":true")), "missing cwd -> error");
+    assert(str_contains(gone, str_from("command failed: pwd could not be started: its working directory cannot be entered (errno 2)")),
+      "and says why");
+    var file = _call(&_exec_handler, "{\"command\": \"pwd\", \"cwd\": \"VERSION\"}");
+    assert(str_contains(file, str_from("cannot be entered (errno 20)")), "a file is no directory");
+    var out = _call(&_exec_handler, "{\"command\": \"pwd\", \"cwd\": \"..\"}");
+    assert(str_contains(out, str_from("outside working directory")), "a cwd outside is refused");
+    return 0;
+}
+
+# _proc_run_posix of `full` with no arguments: its result record.
+fn _run_full(full) {
+    var res = alloc(40);
+    store64(res, 0);
+    store64(res + 8, 0);
+    store64(res + 16, 0);
+    store64(res + 24, 0);
+    store64(res + 32, 0);
+    var argv = vec_new();
+    vec_push(argv, full);
+    return _proc_run_posix(full, argv, 0, res);
+}
+
+# A file the kernel does not run is reported as that, not as a program that exited with 127.
+fn t_exec_refused() {
+    var res = _run_full("/");
+    assert_eq(load64(res + 24), 2, "a directory does not run");
+    assert_streq(load64(res + 32), "the kernel refused to run it (errno 13)", "and says why");
+    var r = _sh("exit 127");
+    assert_eq(_exec_code(r), 127, "a program's own 127 is still an exit code");
+    return 0;
+}
+
+#ifdef CYRIUS_ARCH_X86
+# Set this process's soft descriptor limit (prlimit64, #302 on x86_64), keeping the hard one.
+fn _set_nofile(n) {
+    var rl[16];
+    sys_getrlimit(SZAL_PROC_RLIMIT_NOFILE, &rl);
+    store64(&rl, n);
+    return syscall(302, 0, SZAL_PROC_RLIMIT_NOFILE, &rl, 0);
+}
+
+# Descriptors run out at the third pipe: nothing starts, and the two pipes made are closed again.
+fn _no_pipe() {
+    _proc_close_from(3);
+    _set_nofile(8);
+    var res = _run_full("/bin/true");
+    if (load64(res + 24) != 2) { return 1; }
+    if (streq(load64(res + 32), "could not create a pipe") == 0) { return 2; }
+    var fd = 3;
+    while (fd < 8) {
+        if (_fd_open(fd) == 1) { return 3; }
+        fd = fd + 1;
+    }
+    return 0;
+}
+# The child cannot open /dev/null: it says so and runs nothing. A limit of 4 leaves it 0 to 3.
+fn _no_null() {
+    _proc_close_from(3);
+    var p[8];
+    sys_pipe(&p);
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_dup2(4, 5);
+        _set_nofile(4);
+        var av[16];
+        store64(&av, "/bin/true");
+        store64(&av + 8, 0);
+        _proc_child("/bin/true", &av, _proc_envp(), 0, 1, 2, 5, 0);
+    }
+    sys_close(4);
+    var msg[16];
+    if (_proc_read_all(3, &msg, 16) != 16) { return 1; }
+    if (streq(_proc_start_why(load64(&msg), load64(&msg + 8)), "/dev/null cannot be opened (errno 24)") == 0) { return 2; }
+    if (WEXITSTATUS(_proc_reap(pid)) != 127) { return 3; }
+    return 0;
+}
+# The /proc/self/fd walk needs a descriptor; without one it says so, and nothing is closed.
+fn _no_walk() {
+    _proc_close_from(3);
+    sys_dup2(1, 3);
+    _set_nofile(4);
+    if (_proc_close_listed(3) != 0 - 1) { return 1; }
+    if (_fd_open(3) == 0) { return 2; }
+    return 0;
+}
+fn t_no_descriptors() {
+    assert_eq(_forked(&_no_pipe), 0, "no third pipe");
+    assert_eq(_forked(&_no_null), 0, "no descriptor for /dev/null");
+    assert_eq(_forked(&_no_walk), 0, "no descriptor for the walk");
+    return 0;
+}
+
+# No process to be had: RLIMIT_NPROC (6) at 0 does not hold for root, who skips this.
+fn _no_fork() {
+    _proc_close_from(3);
+    var rl[16];
+    store64(&rl, 0);
+    store64(&rl + 8, 0);
+    syscall(302, 0, 6, &rl, 0);
+    var res = _run_full("/bin/true");
+    if (load64(res + 24) != 2) { return 1; }
+    if (streq(load64(res + 32), "could not fork") == 0) { return 2; }
+    if (_fd_open(3) == 1) { return 3; }
+    return 0;
+}
+fn t_no_process() {
+    if (sys_getuid() == 0) { return 0; }
+    assert_eq(_forked(&_no_fork), 0, "no process");
+    return 0;
+}
+
+# Give `signum` a handler of this machine code (32 bytes at most), in a page of its own with the return
+# stub the kernel asks for (SA_RESTORER).
+fn _handle(signum, code, len) {
+    var page = syscall(9, 0, 4096, 7, 0x22, 0 - 1, 0);
+    memcpy(page + 8, code, len);
+    store64(page, 0x050F0000000FB8);                     # mov eax, 15 (rt_sigreturn); syscall
+    var act[32];
+    store64(&act, page + 8);
+    store64(&act + 8, 0x04000000);
+    store64(&act + 16, page);
+    store64(&act + 24, 0);
+    return syscall(13, signum, &act, 0, 8);
+}
+
+# A host whose SIGCHLD handler takes every child that ended: waitpid(-1, 0, WNOHANG) and ret.
+fn t_sigchld_handlers() {
+    _handle(SIGCHLD, "\xB8\x3D\x00\x00\x00\x48\xC7\xC7\xFF\xFF\xFF\xFF\x31\xF6\xBA\x01\x00\x00\x00\x4D\x31\xD2\x0F\x05\xC3", 25);
+    _lost_status_answers();
+    # A handler that takes none: szal waits for its own, and no zombie stays.
+    _handle(SIGCHLD, "\xC3", 1);
+    _lost_status_answers();
+    assert_eq(sys_waitpid(0 - 1, 0, 1), 0 - 10, "no child is left to be waited for");
+    signal_default(SIGCHLD);
+    return 0;
+}
+
+# A handler of the host's does not run in the process that waits for the program, which is the program's
+# parent: this one, of SIGUSR1, would end it with exit_group(9), and the status would be lost.
+fn t_watcher_signals() {
+    signal_ignore(SIGCHLD);
+    assert_eq(_proc_status_at_risk(), 1, "there is such a process");
+    _handle(10, "\xBF\x09\x00\x00\x00\xB8\xE7\x00\x00\x00\x0F\x05", 12);
+    var code = _exec_code(_sh("kill -USR1 $PPID; exit 3"));
+    signal_default(10);
+    signal_default(SIGCHLD);
+    assert_eq(code, 3, "a program that sends it SIGUSR1 has its exit code");
+    return 0;
+}
+
+# A host with a signal handler: SIGALRM every 100 us, whose handler returns at once. No call that
+# szal_exec waits in may take the interruption for an end.
+fn t_interrupted() {
+    _handle(14, "\xC3", 1);                              # ret
+    var every[32];
+    store64(&every, 0);
+    store64(&every + 8, 100);
+    store64(&every + 16, 0);
+    store64(&every + 24, 100);
+    syscall(38, 0, &every, 0);
+    var bad = 0;
+    var i = 0;
+    while (i < 20) {
+        # It closes both streams and goes on, so szal waits in waitpid; before that in poll.
+        var r = _sh("sleep 0.01; echo done; exec >&- 2>&-; sleep 0.01; exit 3");
+        if (_exec_code(r) != 3 || str_eq_cstr(_exec_out(r), "done\n") == 0) { bad = bad + 1; }
+        var gone = _call(&_exec_handler, "{\"command\": \"pwd\", \"cwd\": \"no_such_directory\"}");
+        if (str_contains(gone, str_from("cannot be entered")) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    store64(&every + 8, 0);
+    store64(&every + 24, 0);
+    syscall(38, 0, &every, 0);
+    signal_default(14);
+    assert_eq(bad, 0, "40 runs under a 100 us timer");
+    return 0;
+}
+
+# Give up after a minute: without the repairs below a run waits for ever.
+fn _watchdog(secs) { return syscall(37, secs); }
+#endif
+#ifndef CYRIUS_ARCH_X86
+fn t_no_descriptors() { return 0; }
+fn t_no_process() { return 0; }
+fn t_sigchld_handlers() { return 0; }
+fn t_watcher_signals() { return 0; }
+fn t_interrupted() { return 0; }
+fn _watchdog(secs) { return 0; }
+#endif
+
+# --- how it ended ---
+
+# A signal ended it: -1, as Rust's `status.code().unwrap_or(-1)`, and no success.
+fn t_exec_killed() {
+    var term = _sh("kill -TERM $$");
+    assert_eq(_exec_code(term), 0 - 1, "SIGTERM -> -1");
+    assert_eq(_exec_ok(term), 0, "and no success");
+    assert_eq(_exec_code(_sh("kill -PIPE $$")), 0 - 1, "a SIGPIPE of its own -> -1");
+    assert_eq(_exec_code(_sh("exit 3")), 3, "an exit code is the exit code");
+    return 0;
+}
+
+# A host that ignores SIGCHLD, or has SA_NOCLDWAIT on it: the kernel reaps its children, and no wait
+# gives their status. Through 2.3.3 every program was then a success, `false` and a killed one too.
+fn _lost_status_answers() {
+    assert_eq(_proc_status_at_risk(), 1, "the host may lose a status");
+    var ok = _sh("echo out; echo err >&2");
+    assert_eq(_exec_code(ok), 0, "a success is one");
+    assert_eq(_exec_ok(ok), 1, "and says so");
+    assert(str_eq_cstr(_exec_out(ok), "out\n") && str_eq_cstr(_exec_err(ok), "err\n"), "with both streams");
+    var bad = _sh("exit 3");
+    assert_eq(_exec_code(bad), 3, "an exit code is the exit code");
+    assert_eq(_exec_ok(bad), 0, "and no success");
+    assert_eq(_exec_code(_sh("kill -KILL $$")), 0 - 1, "a killed program is -1");
+    var gone = _call(&_exec_handler, "{\"command\": \"pwd\", \"cwd\": \"no_such_directory\"}");
+    assert(str_contains(gone, str_from("its working directory cannot be entered (errno 2)")), "a failed start says why");
+    assert_eq(load64(_run_full("/") + 24), 2, "so does a file that does not run");
+    var cut = _call(&_exec_handler, "{\"command\": \"yes\"}");
+    assert_eq(_exec_code(cut), 0, "a program cut at 64 KiB ends");
+    assert_eq(str_len(_exec_out(cut)), 65536, "with 64 KiB kept");
+    # The descriptors and the signals of the program are as they are without all this.
+    var fd = 0;
+    var open = 0;
+    while (fd < 10) {
+        if (_program_fd(fd) == 0) { open = open + (1 << fd); }
+        fd = fd + 1;
+    }
+    assert_eq(open, 7, "it has 0, 1 and 2 open and no other");
+    var text = _exec_out(_call(&_exec_handler, "{\"command\": \"cat\", \"args\": [\"/proc/self/status\"]}"));
+    assert_eq(_status_mask(text, "SigBlk:"), 0, "no signal is blocked");
+    assert_eq(_status_mask(text, "SigIgn:") & 0x1000, 0, "SIGPIPE is not ignored");
+    return 0;
+}
+# SIGCHLD (17) in the SigIgn line of a program's status: bit 16, which _status_mask leaves out.
+fn _child_ignored() {
+    var r = _sh("grep -c 'SigIgn:.*[13579bdf]....$' /proc/self/status");
+    return str_eq_cstr(_exec_out(r), "1\n");
+}
+fn _set_sigchld(handler, flags) {
+    var act[32];
+    store64(&act, handler);
+    store64(&act + 8, flags);
+    store64(&act + 16, 0);
+    store64(&act + 24, 0);
+    #ifdef CYRIUS_ARCH_X86
+    return syscall(13, SIGCHLD, &act, 0, 8);
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    return syscall(134, SIGCHLD, &act, 0, 8);
+    #endif
+}
+fn _open_here() {
+    var n = 0;
+    var fd = 0;
+    while (fd < 64) { n = n + _fd_open(fd); fd = fd + 1; }
+    return n;
+}
+fn t_lost_status() {
+    assert_eq(_proc_status_at_risk(), 0, "with SIGCHLD at its default none is lost");
+    var before = _open_here();
+    signal_ignore(SIGCHLD);
+    _lost_status_answers();
+    assert_eq(_child_ignored(), 0, "SIGCHLD is not ignored in the program");
+    _set_sigchld(0, 2);
+    _lost_status_answers();
+    signal_default(SIGCHLD);
+    assert_eq(_proc_status_at_risk(), 0, "and at its default again");
+    assert_eq(_open_here(), before, "no descriptor is left open");
+    assert_eq(sys_waitpid(0 - 1, 0, 1), 0 - 10, "and no child");
+    return 0;
+}
+
+# Nobody knows how a program ended that somebody else reaped first: -1, never a success.
+fn t_unknown_status() {
+    assert_eq(_proc_reap(0x3FFFFFFF), 0 - 1, "no such child");
+    assert_eq(_proc_exit_code(0 - 1, 0), 0 - 1, "is -1");
+    assert_eq(_proc_exit_code(0 - 1, 1), 0 - 1, "after a cut as well");
+    return 0;
+}
+
+# --- output past the pipe ---
+
+# A program that writes for ever is cut at 64 KiB. The SIGPIPE that ends it is szal's doing, so it is
+# no failure: also in a host that ignores SIGPIPE itself.
+fn t_exec_cut() {
+    var r = _call(&_exec_handler, "{\"command\": \"yes\"}");
+    assert_eq(str_len(_exec_out(r)), 65536, "64 KiB kept");
+    assert_eq(_exec_code(r), 0, "exit code 0");
+    signal_ignore(SIGPIPE);
+    r = _call(&_exec_handler, "{\"command\": \"yes\"}");
+    signal_default(SIGPIPE);
+    assert_eq(_exec_code(r), 0, "the same from a host that ignores SIGPIPE");
+    assert_eq(str_len(_exec_err(r)), 0, "with nothing on stderr");
+    var killed = _sh("yes; kill -TERM $$");
+    assert_eq(_exec_code(killed), 0 - 1, "another signal after the cut is a failure");
+    return 0;
+}
+
+# Both streams are read side by side: neither a full stderr before stdout's end nor the reverse stops
+# the program, and what fits is kept whole.
+fn t_exec_both_streams() {
+    var r = _sh("head -c 200000 /dev/zero >&2; echo done");
+    assert(str_eq_cstr(_exec_out(r), "done\n"), "200,000 bytes of stderr first");
+    assert_eq(str_len(_exec_err(r)), 65536, "64 KiB of it kept");
+    r = _sh("head -c 200000 /dev/zero; echo done >&2");
+    assert(str_eq_cstr(_exec_err(r), "done\n"), "200,000 bytes of stdout first");
+    r = _sh("head -c 65000 /dev/zero; head -c 65535 /dev/zero >&2; exit 5");
+    assert_eq(str_len(_exec_out(r)), 65000, "65,000 bytes of stdout");
+    assert_eq(str_len(_exec_err(r)), 65535, "65,535 bytes of stderr");
+    assert_eq(_exec_code(r), 5, "and the exit code");
+    return 0;
+}
+
+# Bytes that are not UTF-8 read as U+FFFD, as Rust's String::from_utf8_lossy.
+fn t_exec_utf8() {
+    var r = _sh("printf 'caf\\\\351 \\\\303\\\\251'; printf '\\\\377' >&2");
+    assert(str_eq_cstr(_exec_out(r), "caf� é"), "stdout");
+    assert(str_eq_cstr(_exec_err(r), "�"), "stderr");
+    return 0;
+}
+
+# --- NUL bytes ---
+
+# A program's argument ends at its first NUL, so a string holding one is refused wherever it stands.
+fn t_exec_nul() {
+    var why = str_from("a string contains a NUL byte");
+    var r = _call(&_exec_handler, "{\"command\": \"echo\\u0000x\"}");
+    assert(str_contains(r, why), "in the command");
+    r = _call(&_exec_handler, "{\"command\": \"echo\", \"args\": [\"a\", \"b\\u0000c\"]}");
+    assert(str_contains(r, why), "in an argument");
+    r = _call(&_exec_handler, "{\"command\": \"pwd\", \"cwd\": \"..\\u0000\"}");
+    assert(str_contains(r, why), "in cwd");
+    r = _call(&_exec_handler, "{\"command\": \"echo\", \"x\": {\"a\\u0000\": 1}}");
+    assert(str_contains(r, why), "in a nested key");
+    r = _call(&_which_handler, "{\"command\": \"sh\\u0000x\"}");
+    assert(str_contains(r, why), "in szal_which's command");
+    r = _call(&_exec_handler, "{\"command\": \"echo\", \"args\": [\"a\\\\u0000b\"]}");
+    assert(str_eq_cstr(_exec_out(r), "a\\u0000b\n"), "the six characters \\u0000 are fine");
+    return 0;
+}
+
 # --- szal_pid ---
 
 # Pid returns a positive integer. (process_tools.rs 208-215)
@@ -116,6 +663,16 @@ fn t_which_not_found() {
     return 0;
 }
 
+# A name that starts with `-` is no option of `which`: GNU's took `--version` for one, and its version was
+# the path of a program.
+fn t_which_option() {
+    var r = _call(&_which_handler, "{\"command\": \"--version\"}");
+    assert(str_contains(_result_text(r), str_from("\"found\": false")), "--version is no program");
+    r = _call(&_which_handler, "{\"command\": \"--help\"}");
+    assert(str_contains(_result_text(r), str_from("\"found\": false")), "--help is none");
+    return 0;
+}
+
 # --- registration ---
 
 fn t_group_registers() {
@@ -130,6 +687,10 @@ fn t_group_registers() {
 
 fn main() {
     alloc_init();
+    # The descriptor tests count from 3, so 0, 1 and 2 have to be open whatever ran this suite.
+    var std = sys_open("/dev/null", O_RDWR, 0);
+    while (std >= 0 && std < 3) { std = sys_open("/dev/null", O_RDWR, 0); }
+    sys_close(std);
 
     test_group("szal_exec");
     t_exec_echo();
@@ -138,6 +699,33 @@ fn main() {
     t_exec_traversal();
     t_exec_absolute();
     t_exec_missing();
+    t_exec_nul();
+
+    _watchdog(60);
+    test_group("what the program is given");
+    t_child_stdin();
+    t_child_descriptors();
+    t_child_signals();
+    t_host_without_stdio();
+    t_close_from();
+
+    test_group("a program that did not start");
+    t_exec_cwd();
+    t_exec_refused();
+    t_no_descriptors();
+    t_no_process();
+
+    test_group("how it ended");
+    t_exec_killed();
+    t_lost_status();
+    t_sigchld_handlers();
+    t_watcher_signals();
+    t_unknown_status();
+    t_exec_cut();
+    t_exec_both_streams();
+    t_exec_utf8();
+    t_interrupted();
+    _watchdog(0);
 
     test_group("szal_pid");
     t_pid();
@@ -145,6 +733,7 @@ fn main() {
     test_group("szal_which");
     t_which_found();
     t_which_not_found();
+    t_which_option();
 
     test_group("registration");
     t_group_registers();
@@ -154,4 +743,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

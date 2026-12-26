@@ -3,9 +3,11 @@
 # agnos through 2.3.2 — docs/development/issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md).
 #
 # Covers what is agnos-specific in the bundle: szal_exec through spawn_path#43 (argv, exit code, stdout
-# and stderr on two pipes, both drained past the 4080-byte pipe ring, PATH defaulting to /bin, the
-# kernel's refusal of 17 entries and the next spawn unaffected by it), szal_which's own lookup,
-# szal_pid, szal_system_info's "agnos", and the path tools refusing (no getcwd in the 6.7.18 agnos peer).
+# and stderr on two pipes, both drained past the 4080-byte pipe ring, stdin at EOF, a working directory,
+# PATH defaulting to /bin, the kernel's refusal of 17 entries and the next spawn unaffected by it),
+# szal_which's own lookup, szal_pid, szal_system_info's "agnos", and the path tools: confined to the
+# working directory (getcwd#113, agnos 1.57.18), with agnos's own stat record. kybernet starts this
+# program in `/`, where they refuse every path but `/` itself, so it moves to /etc for the rest.
 #
 # NOT a CI suite: an agnos binary does not run on Linux. CI compiles the bundle for agnos
 # (tests/szal_consumer_bundle.tcyr with --agnos); scripts/agnos-smoke.sh builds this program and
@@ -80,6 +82,82 @@ fn agx_str(o, k) { return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(o, k)); 
 fn agx_bool(o, k) { return bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(o, k)); }
 fn agx_has(s, needle) { return str_contains_cstr(s, needle); }
 
+# The path tools and szal_exec's `cwd`, from `/` and then from /etc.
+fn agx_paths(d) {
+    var c = agx_call(d, "szal_cwd", "{}");
+    agx_check(str_eq_cstr(agx_text(c), "/") == 1, "cwd-root", agx_text(c));
+    var r = agx_call(d, "szal_file_read", "{\"path\":\"/etc/hostname\"}");
+    agx_check(agx_is_err(r) == 1 && agx_has(agx_text(r), "outside working directory") == 1, "root-refuses", agx_text(r));
+
+    var moved = sys_chdir("/etc");
+    c = agx_call(d, "szal_cwd", "{}");
+    agx_check(moved == 0 && str_eq_cstr(agx_text(c), "/etc") == 1, "cwd-etc", agx_text(c));
+    r = agx_call(d, "szal_file_read", "{\"path\":\"hostname\"}");
+    agx_check(agx_is_err(r) == 0 && str_eq_cstr(agx_text(r), "szal-agnos\n") == 1, "file-read", agx_text(r));
+    r = agx_call(d, "szal_file_read", "{\"path\":\"../bin/szhelper\"}");
+    agx_check(agx_is_err(r) == 1 && agx_has(agx_text(r), "outside working directory") == 1, "file-read-outside", agx_text(r));
+    r = agx_call(d, "szal_file_read", "{\"path\":\"..\\u0000\"}");
+    agx_check(agx_is_err(r) == 1 && agx_has(agx_text(r), "NUL byte") == 1, "file-read-nul", agx_text(r));
+    r = agx_call(d, "szal_sha256", "{\"file\":\"hostname\"}");
+    agx_check(agx_has(agx_text(r), "9f778c66f881e782b01068d21ea5d983542da3edd6b012eddeaaf2f4f2b66b13") == 1, "sha256-file", agx_text(r));
+
+    r = agx_call(d, "szal_file_stat", "{\"path\":\"hostname\"}");
+    var o = agx_obj(r);
+    agx_check(str_eq_cstr(agx_str(o, "type"), "file") == 1 && agx_int(o, "size") == 11, "file-stat", agx_text(r));
+    r = agx_call(d, "szal_path_exists", "{\"path\":\".\"}");
+    o = agx_obj(r);
+    agx_check(agx_bool(o, "exists") == 1 && agx_bool(o, "is_dir") == 1 && agx_bool(o, "is_file") == 0, "exists-dir", agx_text(r));
+    r = agx_call(d, "szal_path_exists", "{\"path\":\"nosuch\"}");
+    agx_check(agx_bool(agx_obj(r), "exists") == 0, "exists-absent", agx_text(r));
+
+    r = agx_call(d, "szal_file_write", "{\"path\":\"szx.txt\",\"content\":\"one\"}");
+    var w1 = agx_is_err(r);
+    r = agx_call(d, "szal_file_write", "{\"path\":\"szx.txt\",\"content\":\"two\",\"append\":true}");
+    agx_check(w1 == 0 && agx_is_err(r) == 0, "file-write", agx_text(r));
+    r = agx_call(d, "szal_file_read", "{\"path\":\"szx.txt\"}");
+    agx_check(str_eq_cstr(agx_text(r), "onetwo") == 1, "file-append", agx_text(r));
+
+    var made = xmkdir("/etc/sub", 493);
+    r = agx_call(d, "szal_dir_list", "{\"path\":\".\"}");
+    var names = agx_text(r);
+    agx_check(made == 0 && agx_has(names, "\"hostname\"") == 1 && agx_has(names, "\"szx.txt\"") == 1
+      && agx_has(names, "\"directory\"") == 1 && agx_has(names, "\"size\": 11") == 1, "dir-list", names);
+    r = agx_call(d, "szal_dir_list", "{\"path\":\"nosub\"}");
+    var gone = agx_is_err(r);
+    r = agx_call(d, "szal_dir_list", "{\"path\":\"szx.txt\"}");
+    agx_check(gone == 1 && agx_is_err(r) == 1 && agx_has(agx_text(r), "failed to list /etc/szx.txt") == 1,
+      "dir-list-refused", agx_text(r));
+
+    r = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"pwd\",\"0\"],\"cwd\":\"sub\"}");
+    agx_check(str_eq_cstr(agx_str(agx_obj(r), "stdout"), "/etc/sub") == 1, "exec-cwd", agx_text(r));
+    c = agx_call(d, "szal_cwd", "{}");
+    agx_check(str_eq_cstr(agx_text(c), "/etc") == 1, "exec-cwd-back", agx_text(c));
+    r = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"pwd\",\"0\"],\"cwd\":\"nosub\"}");
+    agx_check(agx_is_err(r) == 1 && agx_has(agx_text(r), "its working directory cannot be entered") == 1, "exec-cwd-gone", agx_text(r));
+    # That run set up its pipes and spawned nothing: the host's own next child must not get them. This
+    # one writes to the console, where scripts/agnos-smoke.sh looks for its line.
+    var own = sys_spawn_argv("/bin/szhelper\0child\00\0own-child\0", 32, 0, 0, SPAWN_F_CLEANFD);
+    sys_waitpid_block(own);
+    agx_put("\n");
+    r = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"pwd\",\"0\"]}");
+    agx_check(str_eq_cstr(agx_str(agx_obj(r), "stdout"), "/etc") == 1, "exec-after-cwd-gone", agx_text(r));
+    r = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"pwd\",\"0\"],\"cwd\":\"..\"}");
+    agx_check(agx_is_err(r) == 1 && agx_has(agx_text(r), "outside working directory") == 1, "exec-cwd-outside", agx_text(r));
+
+    # The host's own directory is removed under it: nothing is spawned, for there would be no way back.
+    sys_chdir("/etc/sub");
+    xrmdir("/etc/sub");
+    r = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"pwd\",\"0\"],\"cwd\":\".\"}");
+    var there = vec_new();
+    vec_push(there, "szhelper");
+    vec_push(there, "pwd");
+    vec_push(there, "0");
+    var ran = _proc_run(there, "/bin");
+    agx_check(agx_is_err(r) == 1 && load64(ran + 24) == 2, "exec-home-gone", agx_text(r));
+    sys_chdir("/etc");
+    return 0;
+}
+
 fn agx_main() {
     alloc_init();
     var d = dispatcher_new(tool_registry_new());
@@ -117,8 +195,8 @@ fn agx_main() {
     agx_check(agx_is_err(r4) == 1 && agx_has(agx_text(r4), "nosuchprog not found") == 1, "exec-not-found", agx_text(r4));
     var r5 = agx_call(d, "szal_exec", "{\"command\":\"/bin/szhelper\"}");
     agx_check(agx_is_err(r5) == 1 && agx_has(agx_text(r5), "plain executable name") == 1, "exec-path-refused", agx_text(r5));
-    var r6 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"0\"],\"cwd\":\"/\"}");
-    agx_check(agx_is_err(r6) == 1, "exec-cwd-refused", agx_text(r6));
+    var r6 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"stdin\",\"0\"]}");
+    agx_check(str_eq_cstr(agx_str(agx_obj(r6), "stdout"), "SZH-IN 0") == 1, "exec-stdin-eof", agx_text(r6));
     var r7 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\",\"13\",\"14\",\"15\",\"16\"]}");
     agx_check(agx_is_err(r7) == 1 && agx_has(agx_text(r7), "could not be started") == 1, "exec-17-args-refused", agx_text(r7));
     var r7b = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"5\"]}");
@@ -138,10 +216,7 @@ fn agx_main() {
     var s1 = agx_call(d, "szal_system_info", "{}");
     var so = agx_obj(s1);
     agx_check(str_eq_cstr(agx_str(so, "os"), "agnos") == 1 && agx_int(so, "cpus") == 0, "system-info", agx_text(s1));
-    var c1 = agx_call(d, "szal_cwd", "{}");
-    agx_check(agx_is_err(c1) == 1, "cwd-fails-closed", agx_text(c1));
-    var f1 = agx_call(d, "szal_file_read", "{\"path\":\"/etc/hostname\"}");
-    agx_check(agx_is_err(f1) == 1, "file-read-fails-closed", agx_text(f1));
+    agx_paths(d);
     var u1 = agx_call(d, "szal_uuid", "{\"count\":2}");
     agx_check(agx_is_err(u1) == 0, "uuid", agx_text(u1));
 

@@ -22,6 +22,7 @@ include "lib/fnptr.cyr"
 include "lib/assert.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/uuid.cyr"
 include "src/step.cyr"
@@ -311,9 +312,59 @@ fn main() {
     test_group("step_from_json — malformed input returns 0");
     assert_eq(step_from_json(str_from("not json")), 0, "malformed json -> 0");
 
+    # Rust's fields are u64 and its "no timeout" is u64::MAX: past i64 it reads as the largest i64.
+    test_group("step_from_json — u64 fields past i64");
+    var wide = step_from_json(str_from("{\"name\":\"w\",\"timeout_ms\":18446744073709551615,\"retry_delay_ms\":9223372036854775808}"));
+    assert(wide != 0, "parses");
+    assert_eq(step_timeout_ms(wide), STEP_I64_MAX, "timeout_ms u64::MAX -> no limit");
+    assert_eq(step_retry_delay_ms(wide), STEP_I64_MAX, "retry_delay_ms 2^63 -> largest i64");
+    # Written by szal before 2.4.0, the byte itself:
+    var older = step_from_json(str_from("{\"name\":\"caf\xE9\",\"max_retries\":18446744073709551615,\"hardware\":18446744073709551615}"));
+    assert(older != 0, "an older step still reads");
+    assert(str_eq_cstr(step_name(older), "caf\xEF\xBF\xBD"), "with U+FFFD for the byte");
+    assert_eq(step_max_retries(older), 4294967295, "max_retries, a u32, u64::MAX -> u32::MAX");
+    assert_eq(step_hardware(older), STEP_I64_MAX, "hardware u64::MAX -> largest i64");
+
+    test_group("step_from_json — a negative number is no u64 and no u32: the default");
+    var neg = step_from_json(str_from("{\"name\":\"n\",\"timeout_ms\":-1,\"max_retries\":-1,\"retry_delay_ms\":-1}"));
+    assert_eq(step_timeout_ms(neg), 30000, "timeout_ms -1 -> 30000");
+    assert_eq(step_max_retries(neg), 0, "max_retries -1 -> 0");
+    assert_eq(step_retry_delay_ms(neg), 1000, "retry_delay_ms -1 -> 1000");
+    var most = step_from_json(str_from("{\"name\":\"m\",\"timeout_ms\":0,\"max_retries\":4294967295}"));
+    assert_eq(step_timeout_ms(most), 0, "timeout_ms 0 stays 0");
+    assert_eq(step_max_retries(most), 4294967295, "max_retries u32::MAX stays");
+
+    test_group("step_to_json — names that are not UTF-8");
+    var parent = step_new(str_from("par\xE9nt"));
+    step_with_sub_step(parent, step_new(str_from("\xFFchild")));
+    var pjson = step_to_json(parent);
+    assert(bayan_json_v_parse(pjson) != 0, "any JSON reader takes the text");
+    assert_eq(contains_cstr(pjson, "\"name\":\"par\xEF\xBF\xBDnt\""), 1, "U+FFFD in the name");
+    assert_eq(contains_cstr(pjson, "\"name\":\"\xEF\xBF\xBDchild\""), 1, "and in a sub-step's");
+
+    # A step that puts a program's bytes in its error: the result still reads back.
+    test_group("StepResult — an error that is not UTF-8");
+    var raw = szal_step_result_new(1, 2, STATUS_FAILED, bayan_json_v_null(), 18446744073709551615, 1);
+    step_result_set_error(raw, str_from("caf\xE9: no such file"));
+    var rawjson = step_result_to_json(raw);
+    assert(bayan_json_v_parse(rawjson) != 0, "any JSON reader takes the text");
+    assert_eq(contains_cstr(rawjson, "\"error\":\"caf\xEF\xBF\xBD: no such file\""), 1, "U+FFFD is in it");
+    var rawback = step_result_from_json(rawjson);
+    assert(rawback != 0, "round-trip parses");
+    assert(str_eq_cstr(step_result_error(rawback), "caf�: no such file"), "with U+FFFD for the byte");
+    var cut = step_result_from_json(str_from("{\"step_id\":\"00000000-0000-0000-0000-000000000001\",\"status\":\"Failed\",\"output\":null,\"duration_ms\":18446744073709551615,\"attempts\":1}"));
+    assert_eq(step_result_duration_ms(cut), STEP_I64_MAX, "duration_ms u64::MAX -> largest i64");
+    var olderr = step_result_from_json(str_from("{\"step_id\":\"00000000-0000-0000-0000-000000000001\",\"status\":\"Failed\",\"output\":null,\"duration_ms\":1,\"attempts\":18446744073709551615,\"error\":\"caf\xE9\"}"));
+    assert(olderr != 0, "an older result still reads");
+    assert(str_eq_cstr(step_result_error(olderr), "caf\xEF\xBF\xBD"), "with U+FFFD for the byte");
+    assert_eq(step_result_attempts(olderr), 4294967295, "attempts, a u32, u64::MAX -> u32::MAX");
+    var negr = step_result_from_json(str_from("{\"status\":\"Failed\",\"output\":null,\"duration_ms\":-1,\"attempts\":-1}"));
+    assert_eq(step_result_duration_ms(negr), 0, "duration_ms -1 -> 0");
+    assert_eq(step_result_attempts(negr), 0, "attempts -1 -> 0");
+
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

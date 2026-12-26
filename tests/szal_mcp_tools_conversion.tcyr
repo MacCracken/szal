@@ -24,6 +24,7 @@ include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_conversion.cyr"
 
@@ -118,6 +119,22 @@ fn t_duration_zero() {
     return 0;
 }
 
+# Rust reads the seconds as an f64 and casts it to u64: the fraction goes, and below 0 is 0. Past i64 it
+# is the largest i64 (parity-notes §1). Through 2.3.3 -5 was "-5s".
+fn _duration_is(args, want) {
+    assert(str_contains(_result_text(_call(&_duration_format_handler, args)), str_from(want)), args);
+    return 0;
+}
+fn t_duration_edges() {
+    _duration_is("{\"seconds\": 90.9}", "\"formatted\": \"1m 30s\"");
+    _duration_is("{\"seconds\": -5}", "\"formatted\": \"0s\"");
+    _duration_is("{\"seconds\": -90061.5}", "\"formatted\": \"0s\"");
+    _duration_is("{\"seconds\": 1e30}", "\"formatted\": \"106751991167300d 15h 30m 7s\"");
+    # 2^53 + 1 has no f64 of its own; 2^53 is 104249991374 days, 7 h, 36 min and 32 s.
+    _duration_is("{\"seconds\": 9007199254740993}", "\"formatted\": \"104249991374d 7h 36m 32s\"");
+    return 0;
+}
+
 # Missing seconds is a validation error.
 fn t_duration_missing() {
     var r = _call(&_duration_format_handler, "{}");
@@ -156,6 +173,7 @@ fn main() {
     test_group("szal_duration_format");
     t_duration();
     t_duration_zero();
+    t_duration_edges();
     t_duration_missing();
 
     test_group("registration");
@@ -166,4 +184,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

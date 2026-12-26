@@ -8,7 +8,7 @@
 # Usage: include "src/bus.cyr"
 # Requires: lib/str.cyr (Str + builder), lib/alloc.cyr (alloc_init before any
 # constructor), lib/chrono.cyr (clock_epoch_ns, iso8601), lib/sakshi.cyr +
-# lib/log.cyr (for otel_event_sink output routing).
+# lib/log.cyr (for otel_event_sink output routing), src/json.cyr.
 # Naming: public fns are event_-prefixed and the EventType members SZAL_-prefixed; the otel
 # sink reuses sakshi/log surfaces. (Through 2.1.2 the members were bare FLOW_*/STEP_*, and
 # STEP_COMPLETED / STEP_FAILED / STEP_SKIPPED = 5/6/9 shadowed upstream majra's StepStatus
@@ -287,8 +287,9 @@ fn _event_json_opt_int(sb, key, val, present) {
 # WorkflowEvent). Field set + order matches the Rust struct: event_type,
 # flow_name, step_name, step_id, attempt, duration_ms, error, timestamp.
 # Optional fields render null when absent. timestamp renders as an ISO-8601
-# string at SECOND precision via iso8601 (the epoch-ns is truncated to secs;
-# chrono cannot round-trip subsecond — accepted divergence, see docs/development/parity-notes.md §4).
+# string at SECOND precision via iso8601 (the epoch-ns is truncated to secs — accepted
+# divergence, see docs/development/parity-notes.md §4). UTF-8 throughout: a name or an error may hold
+# any byte, and one that is no text is written as U+FFFD, as _szal_json_build does (src/json.cyr).
 fn event_to_json(e) {
     var sb = str_builder_new();
     str_builder_putc(sb, 123);
@@ -307,7 +308,7 @@ fn event_to_json(e) {
     var secs = event_timestamp(e) / 1000000000;
     str_builder_add_json_str(sb, str_from(iso8601(secs)));
     str_builder_putc(sb, 125);
-    return str_builder_build(sb);
+    return _szal_utf8_lossy(str_builder_build(sb));
 }
 
 # Map an event_type to its OTel-ish status string. Mirrors the status match in
@@ -336,10 +337,7 @@ fn event_status(t) {
 fn otel_event_sink(e) {
     var json = event_to_json(e);
     # str_builder_build NUL-terminates its buffer (out + total), so str_data is a
-    # valid cstr here — log_info/sakshi strlen-scan it safely. Bind the cstr to a
-    # named local before the call: a bare `log_info(str_data(json))` tail-shaped
-    # call miscompiles the argument register here (CO-01 class, port-plan §1.8).
-    var data = str_data(json);
-    log_info(data);
+    # valid cstr here — log_info/sakshi strlen-scan it safely.
+    log_info(str_data(json));
     return 0;
 }

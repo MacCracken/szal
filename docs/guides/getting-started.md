@@ -3,14 +3,14 @@
 ## Build
 
 ```sh
-cyrius deps                              # resolve dependencies
-cyrius build src/main.cyr build/szal    # compile
+cyrius lib sync                          # provision lib/ (szal has no git dependencies)
+cyrius build --strict --no-deps src/main.cyr build/szal
 cyrius test                              # run tests/*.tcyr
 ```
 
 ## Layout
 
-- `src/main.cyr` — entry point. Top-level `var r = main(); syscall(SYS_EXIT, r);`.
+- `src/main.cyr` — entry point. Top-level `var r = main(); sys_exit_group(r);`.
 - `tests/` — test suite (`.tcyr` files, auto-discovered by `cyrius test`).
 - `rust-old/` — original Rust source preserved for parity checks. Do not modify; it's the reference oracle.
 

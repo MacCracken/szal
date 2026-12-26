@@ -68,18 +68,16 @@ fn _ims_list(map) {
     return map_keys(map);
 }
 
-# Lazily-built shared vtable for the InMemoryStorage impl.
-var _ims_vt = 0;
+# Shared vtable for the InMemoryStorage impl. Static storage, not a heap block kept in a global: a
+# caller's alloc scope would take that block back at its alloc_pop. Every call writes the same words.
+var _ims_vt: i64[3];
 
 fn _ims_vtable() {
-    if (_ims_vt == 0) {
-        var vt = alloc(WS_VTABLE_SIZE);
-        store64(vt + 0, &_ims_get_by_name);
-        store64(vt + 8, &_ims_get_by_id);
-        store64(vt + 16, &_ims_list);
-        _ims_vt = vt;
-    }
-    return _ims_vt;
+    var vt = &_ims_vt;
+    store64(vt + 0, &_ims_get_by_name);
+    store64(vt + 8, &_ims_get_by_id);
+    store64(vt + 16, &_ims_list);
+    return vt;
 }
 
 # Create an in-memory WorkflowStorage. Returns a trait object {vtable, map} usable through the
@@ -205,7 +203,7 @@ fn execution_record_to_json(r) {
     } else {
         bayan_json_v_obj_set(o, str_from("finished_at"), bayan_json_v_str_new(fin));
     }
-    return bayan_json_v_build(o);
+    return _szal_json_build(o);
 }
 
 # Build an ExecutionRecord from a parsed json_v object. Uses the port-wide lenient-deserializer
@@ -242,7 +240,7 @@ fn _execution_record_from_v(o) {
 # Deserialize an ExecutionRecord from a JSON object Str. Inverse of execution_record_to_json.
 # Returns 0 on parse failure / OOM.
 fn execution_record_from_json(json) {
-    var o = bayan_json_v_parse(json);
+    var o = _szal_json_parse(json);
     if (o == 0) { return 0; }
     return _execution_record_from_v(o);
 }
@@ -303,18 +301,16 @@ fn _imes_remove(map, eid) {
     return v;
 }
 
-var _imes_vt = 0;
+# Shared vtable for the InMemoryExecutionStore impl (static storage, as _ims_vt).
+var _imes_vt: i64[4];
 
 fn _imes_vtable() {
-    if (_imes_vt == 0) {
-        var vt = alloc(ES_VTABLE_SIZE);
-        store64(vt + 0, &_imes_save);
-        store64(vt + 8, &_imes_get);
-        store64(vt + 16, &_imes_list);
-        store64(vt + 24, &_imes_remove);
-        _imes_vt = vt;
-    }
-    return _imes_vt;
+    var vt = &_imes_vt;
+    store64(vt + 0, &_imes_save);
+    store64(vt + 8, &_imes_get);
+    store64(vt + 16, &_imes_list);
+    store64(vt + 24, &_imes_remove);
+    return vt;
 }
 
 # Create an in-memory ExecutionStore. Returns a trait object {vtable, map}. Mirrors

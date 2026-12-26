@@ -74,19 +74,28 @@ fn _run_attempt(handler, step, timeout_ms) {
     store64(arg + SW_STEP, step);
     store64(arg + SW_CHAN, chan);
     var t = thread_create(&_step_worker, arg);
-    var deadline = clock_now_ms() + timeout_ms;
+    var began = clock_now_ms();
     while (1 == 1) {
         var b = chan_try_recv(chan);
         if (b != 0) {
             thread_join(t);
             return b;
         }
-        if (clock_now_ms() >= deadline) {
+        # The time gone by, not a deadline: `began + timeout_ms` is past i64 for a timeout just below it.
+        if (clock_now_ms() - began >= timeout_ms) {
             return 0;
         }
         sleep_ms(1);
     }
     return 0;
+}
+
+# How often a step with `max_retries` is tried: once more than that, and once at least. The largest i64
+# is itself, where adding 1 would give a negative number and no attempt at all.
+fn _step_max_attempts(max_retries) {
+    if (max_retries < 0) { return 1; }
+    if (max_retries == STEP_I64_MAX) { return STEP_I64_MAX; }
+    return max_retries + 1;
 }
 
 # Build "step timeout: {name} after {ms}ms" (SzalError::StepTimeout Display, error.rs). name is Str.
@@ -132,7 +141,7 @@ fn execute_step_with_handler(step, ctx) {
     var fname = flow_ctx_name(flow);
     var name = step_name(step);
     var sid = uuid_to_str(step_id_hi(step), step_id_lo(step));
-    var max_attempts = step_max_retries(step) + 1;
+    var max_attempts = _step_max_attempts(step_max_retries(step));
     var timeout_ms = step_timeout_ms(step);
     var last_error = 0;
     var total_start = clock_now_ms();

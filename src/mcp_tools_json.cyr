@@ -29,6 +29,10 @@ fn _json_eq(a, b) {
         if (bayan_json_v_int(a) == bayan_json_v_int(b)) { return 1; }
         return 0;
     }
+    if (ta == JTAG_UINT) {
+        if (bayan_json_v_uint(a) == bayan_json_v_uint(b)) { return 1; }
+        return 0;
+    }
     if (ta == JTAG_FLOAT) {
         if (f64_eq(bayan_json_v_float(a), bayan_json_v_float(b)) == 1) { return 1; }
         return 0;
@@ -74,6 +78,7 @@ fn _json_type_name(v) {
     if (t == JTAG_NULL) { return "null"; }
     if (t == JTAG_BOOL) { return "boolean"; }
     if (t == JTAG_INT) { return "number"; }
+    if (t == JTAG_UINT) { return "number"; }
     if (t == JTAG_FLOAT) { return "number"; }
     if (t == JTAG_STR) { return "string"; }
     if (t == JTAG_ARR) { return "array"; }

@@ -28,6 +28,7 @@ include "lib/thread_local.cyr"
 include "lib/sigil.cyr"
 include "lib/random.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/md5.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_hash.cyr"
@@ -150,4 +151,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

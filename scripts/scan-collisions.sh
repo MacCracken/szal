@@ -4,7 +4,8 @@
 # WHY THIS EXISTS. Cyrius resolves fns, top-level `var`s, `const`s and enum CONSTANTS in ONE flat
 # namespace, last-definition-wins. `cyrius build --strict` does NOT report most of that:
 #
-#   fn X    vs fn X                        -> warning
+#   fn X    vs fn X                        -> warning   (from cyrius 6.7.24 an ERROR under --strict
+#                                                       when two files define it)
 #   enumconst X vs enumconst X, diff value -> warning   (SILENT if the values match; and SILENT
 #                                                       past var index 1024 until cyrius 6.6.8)
 #   enum/var vs var, different int         -> warning
@@ -15,8 +16,8 @@
 #   struct X vs fn X                       -> SILENT       that name jumps into .bss. szal
 #   enum TYPE name vs enum TYPE name       -> SILENT       dispatches 54 MCP tools via fn pointers.
 #   struct X vs struct X, other layout     -> warning   from 6.6.20 (SILENT at 6.6.6); the FIRST wins
-# (Re-measured with cycc 6.6.6 and 6.6.20 at szal 2.2.1, 6.7.9 at 2.3.0 and 6.7.18 at 2.3.1 — every
-# row unchanged since 6.6.20.)
+# (Re-measured with cycc 6.6.6 and 6.6.20 at szal 2.2.1, 6.7.9 at 2.3.0, 6.7.18 at 2.3.1 and, at
+# 2.4.0, 6.7.24 — only the first row has changed since 6.6.20; it was still a warning on 6.7.18.)
 #
 # A later same-named enum constant wins for EVERY read, including reads compiled before it — at any
 # var index, on both compilers (measured at 2.2.1: `fn early() { return K; }` between `K = 6` and

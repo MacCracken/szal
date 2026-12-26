@@ -25,6 +25,7 @@ include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/uuid.cyr"
 include "src/mcp.cyr"
 include "src/mcp_tools_encoding.cyr"
@@ -99,6 +100,24 @@ fn t_base64_bad_op() {
     return 0;
 }
 
+# Input that is not base64, and bytes that are not UTF-8, are errors. (encoding_tools.rs 87-101)
+fn t_base64_refused() {
+    var bad = "{\"input\": \"!!!\", \"operation\": \"decode\"}";
+    assert(str_contains(_call(&_base64_handler, bad), str_from("base64 decode error: ")), "no base64 -> error");
+    bad = "{\"input\": \"aGVsbG8gd29ybGQ\", \"operation\": \"decode\"}";
+    assert(str_contains(_call(&_base64_handler, bad), str_from("base64 decode error: ")), "padding missing -> error");
+    # /w== is the byte FF.
+    bad = "{\"input\": \"/w==\", \"operation\": \"decode\"}";
+    var r = _call(&_base64_handler, bad);
+    assert(str_contains(r, str_from("decoded bytes are not valid UTF-8")), "bytes that are no text -> error");
+    assert(str_contains(r, str_from("\"error_code\":\"internal\"")), "with Rust's code");
+    var none = _call(&_base64_handler, "{\"input\": \"\", \"operation\": \"decode\"}");
+    assert_eq(str_len(_result_text(none)), 0, "nothing decodes to nothing");
+    var utf8 = _call(&_base64_handler, "{\"input\": \"w6k=\", \"operation\": \"decode\"}");
+    assert(str_eq_cstr(_result_text(utf8), "é"), "two bytes of UTF-8");
+    return 0;
+}
+
 # --- registration ---
 
 # The group registers both tools into a dispatcher.
@@ -122,6 +141,7 @@ fn main() {
     t_base64_roundtrip();
     t_base64_missing_input();
     t_base64_bad_op();
+    t_base64_refused();
 
     test_group("registration");
     t_group_registers();
@@ -131,4 +151,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

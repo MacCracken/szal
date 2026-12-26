@@ -384,7 +384,7 @@ fn flow_to_json(f) {
     }
     bayan_json_v_obj_set(o, str_from("version"),
       bayan_json_v_int_new(flow_version(f)));
-    return bayan_json_v_build(o);
+    return _szal_json_build(o);
 }
 
 # Build a FlowDef from a parsed json_v object with serde-default semantics: a missing version
@@ -436,14 +436,14 @@ fn _flow_from_v(o) {
     }
     # timeout_ms (Option<u64> -> None when missing/null)
     var to_v = bayan_json_v_obj_get_by_cstr(o, "timeout_ms");
-    if (bayan_json_v_is_int(to_v) == 1) {
+    if (_szal_json_is_u64(to_v) == 1) {
         store64(f + FD_TIMEOUT_PRESENT, 1);
-        store64(f + FD_TIMEOUT_MS, bayan_json_v_int(to_v));
+        store64(f + FD_TIMEOUT_MS, _szal_json_int(to_v));
     }
     # version (#[serde(default = "default_flow_version")] -> 1 when missing)
     var ver_v = bayan_json_v_obj_get_by_cstr(o, "version");
-    if (bayan_json_v_is_int(ver_v) == 1) {
-        store64(f + FD_VERSION, bayan_json_v_int(ver_v));
+    if (_szal_json_is_u64(ver_v) == 1) {
+        store64(f + FD_VERSION, _szal_json_u32(ver_v));
     }
     return f;
 }
@@ -452,7 +452,7 @@ fn _flow_from_v(o) {
 # 1, missing optionals default rather than fail). Returns 0 on parse failure. Mirrors
 # serde_json::from_str::<FlowDef>.
 fn flow_from_json(json) {
-    var o = bayan_json_v_parse(json);
+    var o = _szal_json_parse(json);
     if (o == 0) { return 0; }
     return _flow_from_v(o);
 }

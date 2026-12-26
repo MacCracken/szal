@@ -86,7 +86,7 @@ fn _step_progress_to_json(sp) {
     bayan_json_v_obj_set(o, str_from("step_id"),
       bayan_json_v_str_new(step_progress_step_id(sp)));
     bayan_json_v_obj_set(o, str_from("data"), step_progress_data(sp));
-    return bayan_json_v_build(o);
+    return _szal_json_build(o);
 }
 
 # Build a single SSE frame. `event`/`id` are Str or 0 (absent); `data` is a Str. Multi-line `data`

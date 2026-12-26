@@ -34,6 +34,7 @@ include "lib/process.cyr"
 include "src/vendor/ai-hwaccel.cyr"
 include "src/vendor/majra.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -136,6 +137,276 @@ fn t_http_private() {
     return 0;
 }
 
+# What szal_http makes of the host in `url`.
+fn _kind(url) {
+    var host = _net_host(str_from(url));
+    if (host == 0) { return NET_HOST_BAD; }
+    return _net_host_kind(host);
+}
+fn _is_private(url) { return assert_eq(_kind(url), NET_HOST_PRIVATE, url); }
+fn _is_public(url) { return assert_eq(_kind(url), NET_HOST_PUBLIC, url); }
+fn _is_metadata(url) { return assert_eq(_kind(url), NET_HOST_METADATA, url); }
+fn _is_bad(url) { return assert_eq(_kind(url), NET_HOST_BAD, url); }
+
+# The host is the one curl asks. curl 8.24 reads every URL of the first group as 127.0.0.1 or 0.0.0.0
+# (seen with a server there). Through 2.3.3 all but the plain ones passed.
+fn t_http_host_forms() {
+    _is_private("http://127.0.0.1:38471/i.txt");
+    _is_private("https://127.0.0.1/");
+    _is_private("http://u@127.0.0.1/");
+    _is_private("http://example.com@127.0.0.1/");
+    _is_private("http://u:p@127.0.0.1:80/");
+    _is_private("http://example.com:80@127.0.0.1/");
+    _is_private("http://example.com\\@127.0.0.1/");
+    _is_private("http://127.0.0.1?x");
+    _is_private("http://127.0.0.1#x");
+    _is_private("http://127.1/");
+    _is_private("http://127.0.1/");
+    _is_private("http://2130706433/");
+    _is_private("http://0x7f.1/");
+    _is_private("http://0X7F000001/");
+    _is_private("http://0x7f.0x0.0x0.0x1/");
+    _is_private("http://0177.0.0.1/");
+    _is_private("http://00000000177.1/");
+    _is_private("http://127.0.0.1./");
+    _is_private("http://127.255.255.254/");
+    _is_private("http://0/");
+    _is_private("http://0.0.0.0/");
+    _is_private("http://LOCALHOST/");
+    _is_private("http://localhost./");
+    _is_private("http://x.localhost/");
+
+    # Names and addresses of the public internet, also beside a private range.
+    _is_public("http://example.com/");
+    _is_public("http://user@example.com:8080/a@127.0.0.1");
+    _is_public("http://example.com?u=http://127.0.0.1/");
+    _is_public("http://example.com#@127.0.0.1/");
+    _is_public("http://notlocalhost/");
+    _is_public("http://localhost.example.com/");
+    _is_public("http://127.0.0.1.example.com/");
+    _is_public("http://4291bcaa9cc7:8080/");
+    _is_public("http://a_b-c.example/");
+    _is_public("http://8.8.8.8/");
+    _is_public("http://08x/");
+    _is_public("http://1.1/");
+    _is_public("http://9.255.255.255/");
+    _is_public("http://11.0.0.0/");
+    _is_public("http://126.255.255.255/");
+    _is_public("http://128.0.0.1/");
+    _is_public("http://169.253.255.255/");
+    _is_public("http://169.255.0.0/");
+    _is_public("http://172.15.255.255/");
+    _is_public("http://172.32.0.0/");
+    _is_public("http://192.167.255.255/");
+    _is_public("http://192.169.0.0/");
+    _is_public("http://172.15.example.com/");
+    _is_public("http://172.32.example.com/");
+
+    _is_private("http://10.0.0.0/");
+    _is_private("http://10.255.255.255/");
+    _is_private("http://012.1/");
+    _is_private("http://169.254.0.1/");
+    _is_private("http://169.254.169.253/");
+    _is_private("http://172.16.0.0/");
+    _is_private("http://172.31.255.255/");
+    _is_private("http://0xAC.0x10.1/");
+    _is_private("http://192.168.0.0/");
+    _is_private("http://3232235777/");
+    # As in Rust, a name that begins so counts as one.
+    _is_private("http://10.example.com/");
+    _is_private("http://192.168.example.com/");
+    _is_private("http://172.16.example.com/");
+    _is_private("http://172.31.example.com/");
+
+    _is_metadata("http://169.254.169.254/latest/meta-data/");
+    _is_metadata("http://u@169.254.169.254/");
+    _is_metadata("http://2852039166/");
+    _is_metadata("http://0xA9.254.0xa9fe/");
+    _is_metadata("http://[::ffff:169.254.169.254]/");
+    _is_metadata("http://METADATA.google.internal./");
+    _is_metadata("http://metadata.goog:80/");
+    return 0;
+}
+
+# With two `@` the host is what follows the last. curl 8.24 asks no such URL ("Bad hostname").
+fn t_http_host_two_ats() {
+    _is_private("http://a@b@127.0.0.1/");
+    _is_public("http://a@127.0.0.1@example.com/");
+    return 0;
+}
+
+# IPv6 addresses. Through 2.3.3 the host of each was `[`, and passed.
+fn t_http_host_ipv6() {
+    _is_private("http://[::1]/");
+    _is_private("http://u@[::1]:8080/");
+    _is_private("http://[0:0:0:0:0:0:0:1]/");
+    _is_private("http://[::]/");
+    _is_private("http://[::ffff:127.0.0.1]/");
+    _is_private("http://[::FFFF:7F00:1]/");
+    _is_private("http://[::10.0.0.1]/");
+    _is_private("http://[64:ff9b::192.168.1.1]/");
+    _is_private("http://[fe80::1]/");
+    _is_private("http://[fe80::1%25eth0]/");
+    _is_private("http://[febf::1]/");
+    _is_private("http://[fc00::1]/");
+    _is_private("http://[fd00:ec2::254]/");
+    _is_public("http://[2606:4700::1111]/");
+    _is_public("http://[2606:4700::1111]:443/");
+    _is_public("http://[::ffff:8.8.8.8]/");
+    _is_public("http://[64:ff9b::8.8.8.8]/");
+    _is_public("http://[64:ff9b:1::192.168.1.1]/");
+    _is_public("http://[64:ff9b::1:0:192.168.1.1]/");
+    _is_public("http://[2a80::1]/");
+    _is_public("http://[::1:0:0:0:1]/");
+    _is_public("http://[::fffe:127.0.0.1]/");
+    _is_public("http://[fec0::1]/");
+    _is_public("http://[fe00::1]/");
+    _is_public("http://[ff02::1]/");
+    _is_bad("http://[::1/");
+    _is_bad("http://[::1]x/");
+    _is_bad("http://[]/");
+    _is_bad("http://[127.0.0.1]/");
+    _is_bad("http://[1-1]27.0.0.1/");
+    return 0;
+}
+
+# A URL whose host szal cannot be sure of is refused. curl decodes `%2E`, takes a third slash for one of
+# the scheme's, expands `[7-7]` and `{a,b}` (szal passes -g as well), and maps some letters outside ASCII.
+fn t_http_host_bad() {
+    _is_bad("http://");
+    _is_bad("http:///127.0.0.1/");
+    _is_bad("http://u@/");
+    _is_bad("http://:80/");
+    _is_bad("http://?x");
+    _is_bad("http://127%2E0.0.1/");
+    _is_bad("http://%6cocalhost/");
+    _is_bad("http://12[7-7].0.0.1/");
+    _is_bad("http://{127.0.0.1,example.com}/");
+    _is_bad("http://１２７.0.0.1/");
+    _is_bad("http://ex ample.com/");
+    _is_bad("http://./");
+    _is_bad("http://localhost../");
+    # A last part that is a number makes it an address, and these are none.
+    _is_bad("http://127.0.0.256/");
+    _is_bad("http://127.0.0.08/");
+    _is_bad("http://127.0.0.0x/");
+    _is_bad("http://256.1/");
+    _is_bad("http://1.2.3.4.5/");
+    _is_bad("http://1.2.3.4.0/");
+    _is_bad("http://1..2/");
+    _is_bad("http://1.16777216/");
+    _is_public("http://1.16777215/");
+    _is_bad("http://4294967296/");
+    _is_public("http://4294967295/");
+    _is_bad("http://18446744073709551617/");
+    _is_bad("http://example.1/");
+    return 0;
+}
+
+# What a caller sees.
+fn t_http_refusals() {
+    var r = _call(&_http_handler, "{\"url\": \"http://u@127.1:38471/i.txt\"}");
+    assert(str_eq_cstr(_result_text(r), "requests to private/internal addresses are blocked: 127.1"), "private");
+    assert(str_contains(r, str_from("\"error_code\":\"permission_denied\"")), "is permission_denied");
+    r = _call(&_http_handler, "{\"url\": \"http://u@169.254.169.254/\"}");
+    assert(str_eq_cstr(_result_text(r), "requests to 169.254.169.254 are blocked"), "metadata");
+    assert(str_contains(r, str_from("\"error_code\":\"permission_denied\"")), "is permission_denied too");
+    r = _call(&_http_handler, "{\"url\": \"http:///127.0.0.1/\"}");
+    assert(str_contains(_result_text(r), str_from("the URL has no valid host")), "no host");
+    assert(str_contains(r, str_from("\"error_code\":\"validation\"")), "is a validation error");
+    assert(str_eq_cstr(_net_host_key(str_from("EXAMPLE.com.")), "example.com"), "the name a rate is kept for");
+    assert(str_eq_cstr(_net_host_key(str_from(".")), "."), "a lone dot stays");
+    return 0;
+}
+
+# szal_http with `extra` beside the url: a validation error that says `want`. The name of the host ends in
+# .invalid, so a request that is not refused is curl's error.
+fn _http_invalid(extra, want) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"url\": \"http://nobody.invalid/\", ");
+    str_builder_add_cstr(sb, extra);
+    str_builder_add_cstr(sb, "}");
+    var r = _call(&_http_handler, str_cstr(str_builder_build(sb)));
+    assert(str_eq_cstr(_result_text(r), want), want);
+    assert(str_contains(r, str_from("\"error_code\":\"validation\"")), "is a validation error");
+    return 0;
+}
+
+# A header name is an HTTP token. curl reads `-H @name` as a file of header lines to send, drops a header
+# without a name, and sends any other as it is.
+fn t_http_header_names() {
+    _http_invalid("\"headers\": {\"@/etc/passwd\": \"x\"}", "invalid header name: '@/etc/passwd'");
+    _http_invalid("\"headers\": {\"@a\": \"/../../secret.txt\"}", "invalid header name: '@a'");
+    _http_invalid("\"headers\": {\"A\": \"b\", \"@a\": \"c\"}", "invalid header name: '@a'");
+    _http_invalid("\"headers\": {\"\": \"x\"}", "invalid header name: ''");
+    _http_invalid("\"headers\": {\"A b\": \"x\"}", "invalid header name: 'A b'");
+    _http_invalid("\"headers\": {\"A:\": \"x\"}", "invalid header name: 'A:'");
+    _http_invalid("\"headers\": {\"A;\": \"x\"}", "invalid header name: 'A;'");
+    _http_invalid("\"headers\": {\"é\": \"x\"}", "invalid header name: 'é'");
+    # Rust's error for a line break stays what it was.
+    _http_invalid("\"headers\": {\"A\\nB\": \"x\"}", "header 'A\nB' contains invalid newline characters");
+    _http_invalid("\"headers\": {\"A\": \"x\\r\"}", "header 'A' contains invalid newline characters");
+    return 0;
+}
+
+# A method is one too. curl writes it as it is, so one with a line break is a request of its own, and
+# another host's in the header lines that follow.
+fn t_http_methods() {
+    _http_invalid("\"method\": \"GET /b HTTP/1.1\\r\\nHost: b\\r\\n\\r\\nGET\"",
+        "invalid method: 'GET /b HTTP/1.1\r\nHost: b\r\n\r\nGET'");
+    _http_invalid("\"method\": \"A\\nB\"", "invalid method: 'A\nB'");
+    _http_invalid("\"method\": \"GET /b\"", "invalid method: 'GET /b'");
+    _http_invalid("\"method\": \"@VERSION\"", "invalid method: '@VERSION'");
+    _http_invalid("\"method\": \"\"", "invalid method: ''");
+    return 0;
+}
+
+# Each byte of 0 to 255 as the whole of a name: a letter, a digit or one of the 15 signs of RFC 9110.
+fn t_http_token() {
+    var signs = str_from("!#$%&'*+-.^_`|~");
+    assert_eq(str_len(signs), 15, "15 signs");
+    var one[8];
+    var wrong = 0;
+    var c = 0;
+    while (c < 256) {
+        store8(&one, c);
+        var want = 0;
+        if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { want = 1; }
+        if (str_contains(signs, str_new(&one, 1)) == 1) { want = 1; }
+        if (_net_is_token(str_new(&one, 1)) != want) { wrong = wrong + 1; }
+        c = c + 1;
+    }
+    assert_eq(wrong, 0, "each byte is in a token or not");
+    assert_eq(_net_is_token(str_from("X-Request-Id")), 1, "a name");
+    assert_eq(_net_is_token(str_from("X Request-Id")), 0, "one with a space in it");
+    assert_eq(_net_is_token(str_from("")), 0, "none");
+    return 0;
+}
+
+# curl sends no body with HEAD: its `-I` and `--data-raw` exclude each other.
+fn t_http_head_body() {
+    _http_invalid("\"method\": \"HEAD\", \"body\": \"x=1\"", "a HEAD request cannot carry a body");
+    return 0;
+}
+
+# What is left of an answer that was cut: without the line of the status, or the part of it that is there.
+fn _status_off(raw, want) { return assert(str_eq_cstr(_net_cut_status(str_from(raw)), want), raw); }
+fn t_http_cut_status() {
+    _status_off("a\n200", "a");
+    _status_off("a\n20", "a");
+    _status_off("a\n2", "a");
+    _status_off("a\n", "a");
+    _status_off("a\n\n", "a\n");
+    _status_off("\n200", "");
+    _status_off("a\n2000", "a\n2000");
+    _status_off("a\n2x0", "a\n2x0");
+    _status_off("a200", "a200");
+    _status_off("200", "200");
+    _status_off("a", "a");
+    _status_off("", "");
+    return 0;
+}
+
 # Missing url is a validation error.
 fn t_http_missing() {
     var r = _call(&_http_handler, "{}");
@@ -165,6 +436,19 @@ fn t_dns_invalid() {
     return 0;
 }
 
+# A name that starts with `-` is no option of getent's: `--help` gave the words of its help as addresses,
+# and `-i` those of no name at all, the host's own.
+fn t_dns_option() {
+    var r = _call(&_dns_handler, "{\"hostname\": \"--help\"}");
+    assert(str_eq_cstr(_result_text(r), "DNS lookup failed for --help"), "--help");
+    assert(str_contains(r, str_from("\"error_code\":\"io_error\"")), "as for a name that is unknown");
+    r = _call(&_dns_handler, "{\"hostname\": \"-i\"}");
+    assert(str_eq_cstr(_result_text(r), "DNS lookup failed for -i"), "-i");
+    r = _call(&_dns_handler, "{\"hostname\": \"--\"}");
+    assert(str_eq_cstr(_result_text(r), "DNS lookup failed for --"), "--");
+    return 0;
+}
+
 # --- szal_port_check ---
 
 # A closed port reports open:false. (net_tools.rs 436-443)
@@ -183,6 +467,42 @@ fn t_port_invalid() {
     return 0;
 }
 
+# A timeout below 0 is no u64, so the default counts, 3000 ms. (Handed on, it is "no limit" to connect,
+# which gives up after two minutes.) The port is that of a listener with no room for another connection.
+fn t_port_timeout_default() {
+    var lt, lfd = tcp_socket();
+    assert_eq(is_ok(lt), 1, "a socket");
+    var port = 38500;
+    var bt = 1;
+    while (port < 38600 && is_ok(bt) == 0) {
+        port = port + 1;
+        var t, v = sock_bind(lfd, INADDR_LOOPBACK(), port);
+        bt = t;
+    }
+    var nt, nv = sock_listen(lfd, 0);
+    assert_eq(is_ok(nt), 1, "a listener");
+    var held = vec_new();
+    var full = 0;
+    while (full == 0 && vec_len(held) < 20) {
+        var ct, cfd = tcp_socket();
+        vec_push(held, cfd);
+        if (net_connect_nb(cfd, INADDR_LOOPBACK(), port, 100) == _NET_CONN_NB_TIMEOUT) { full = 1; }
+    }
+    assert_eq(full, 1, "which takes no more");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"timeout_ms\": -1, \"port\": ");
+    str_builder_add_int(sb, port);
+    str_builder_add_cstr(sb, "}");
+    var began = clock_now_ms();
+    var r = _call(&_port_check_handler, str_cstr(str_builder_build(sb)));
+    var took = clock_now_ms() - began;
+    assert(str_contains(_result_text(r), str_from("\"open\": false")), "no answer from it");
+    assert(took >= 2900 && took < 20000, "after the default, 3000 ms");
+    while (vec_len(held) > 0) { sock_close(vec_pop(held)); }
+    sock_close(lfd);
+    return 0;
+}
+
 # --- szal_url_encode ---
 
 # Encoding percent-escapes reserved characters. (net_tools.rs 445-454)
@@ -196,6 +516,35 @@ fn t_url_encode() {
 fn t_url_decode() {
     var r = _call(&_url_encode_handler, "{\"input\": \"hello%20world\", \"operation\": \"decode\"}");
     assert(str_eq_cstr(_result_text(r), "hello world"), "decodes percent escapes");
+    return 0;
+}
+
+# Decoding to bytes that are not UTF-8 is an error. (net_tools.rs 400-406)
+fn t_url_decode_utf8() {
+    var r = _call(&_url_encode_handler, "{\"input\": \"caf%C3%A9\", \"operation\": \"decode\"}");
+    assert(str_eq_cstr(_result_text(r), "café"), "two bytes of UTF-8");
+    r = _call(&_url_encode_handler, "{\"input\": \"caf%E9\", \"operation\": \"decode\"}");
+    assert(str_contains(r, str_from("decoded bytes are not valid UTF-8")), "a byte that is no text -> error");
+    assert(str_contains(r, str_from("\"error_code\":\"validation\"")), "with Rust's code");
+    return 0;
+}
+
+# A NUL byte in what a program is given is refused: curl and getent read up to it, so the host that was
+# checked would not be the host that is asked.
+fn t_nul() {
+    var why = str_from("a string contains a NUL byte");
+    var r = _call(&_http_handler, "{\"url\": \"http://127.0.0.1\\u0000.example.com/\"}");
+    assert(str_contains(r, why), "in url");
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"method\": \"GET\\u0000\"}");
+    assert(str_contains(r, why), "in method");
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"headers\": {\"A\": \"b\\u0000\"}}");
+    assert(str_contains(r, why), "in a header");
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"body\": \"\\u0000\"}");
+    assert(str_contains(r, why), "in the body");
+    r = _call(&_dns_handler, "{\"hostname\": \"localhost\\u0000.example.com\"}");
+    assert(str_contains(r, why), "in hostname");
+    r = _call(&_url_encode_handler, "{\"input\": \"a\\u0000b\"}");
+    assert(str_eq_cstr(_result_text(r), "a%00b"), "but szal_url_encode takes one");
     return 0;
 }
 
@@ -269,6 +618,110 @@ fn t_args_refused_everywhere() {
     }
     assert_eq(refused, 45, "all 45 argument-reading tools refuse a duplicate key");
     assert_eq(answered, 9, "the nine no-argument tools still answer");
+    return 0;
+}
+
+# --- numbers in the arguments of every tool ---
+
+# The answer of tool `name` to `args` holds `want`.
+fn _tool_says(name, args, want, msg) {
+    var all = szal_all_tools();
+    var i = 0;
+    while (i < vec_len(all)) {
+        var t = vec_get(all, i);
+        if (streq(tool_def_name(szal_tool_def_of(t)), name) == 1) {
+            assert(str_contains(_result_text(_call(szal_tool_handler_of(t), args)), str_from(want)), msg);
+            return 0;
+        }
+        i = i + 1;
+    }
+    assert(0, name);
+    return 0;
+}
+
+# The number of items in the JSON array that tool `name` answers to `args`, or -1 without such a tool.
+fn _tool_items(name, args) {
+    var all = szal_all_tools();
+    var i = 0;
+    while (i < vec_len(all)) {
+        var t = vec_get(all, i);
+        if (streq(tool_def_name(szal_tool_def_of(t)), name) == 1) {
+            return bayan_json_v_arr_len(bayan_json_v_parse(_result_text(_call(szal_tool_handler_of(t), args))));
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# 18446744073709551615 (Rust's u64::MAX) in an argument is the largest i64, not absent and not 0.
+fn t_u64_arguments() {
+    _tool_says("szal_base_convert", "{\"value\":\"1\",\"from_base\":18446744073709551615,\"to_base\":10}",
+        "supported bases: 2, 8, 10, 16", "from_base");
+    _tool_says("szal_base_convert", "{\"value\":\"1\",\"from_base\":10,\"to_base\":18446744073709551615}",
+        "supported bases: 2, 8, 10, 16", "to_base");
+    # 2^63 / 1024^4 = 8388608, and (2^63 - 1) seconds are 106751991167300 days and 55807 seconds.
+    _tool_says("szal_byte_format", "{\"bytes\":18446744073709551615}", "\"8388608.00 TB\"", "bytes");
+    _tool_says("szal_duration_format", "{\"seconds\":18446744073709551615}",
+        "\"106751991167300d 15h 30m 7s\"", "seconds");
+    _tool_says("szal_engine_create", "{\"max_concurrency\":18446744073709551615}",
+        "\"max_concurrency\": 9223372036854775807", "max_concurrency");
+    _tool_says("szal_engine_create", "{\"global_timeout_ms\":18446744073709551615}",
+        "\"global_timeout_ms\": 9223372036854775807", "global_timeout_ms");
+    _tool_says("szal_result_inspect", "{\"result_json\":\"{\\\"total_duration_ms\\\":18446744073709551615}\"}",
+        "\"total_duration_ms\": 9223372036854775807", "total_duration_ms");
+    _tool_says("szal_flow_create", "{\"name\":\"f\",\"mode\":\"dag\",\"timeout_ms\":18446744073709551615}",
+        "\"timeout_ms\": 9223372036854775807", "a flow's timeout_ms");
+    _tool_says("szal_step_create", "{\"name\":\"s\",\"timeout_ms\":18446744073709551615}",
+        "\"timeout_ms\": 9223372036854775807", "a step's timeout_ms");
+    _tool_says("szal_step_create", "{\"name\":\"s\",\"max_retries\":18446744073709551615}",
+        "\"max_retries\": 4294967295", "max_retries, a u32");
+    _tool_says("szal_step_create",
+        "{\"name\":\"s\",\"max_retries\":1,\"retry_delay_ms\":18446744073709551615}",
+        "\"retry_delay_ms\": 9223372036854775807", "retry_delay_ms");
+    _tool_says("szal_port_check", "{\"port\":18446744073709551615}",
+        "port 9223372036854775807 out of range", "port");
+    assert_eq(_tool_items("szal_uuid", "{\"count\":18446744073709551615}"), 100, "count: the most it makes, 100");
+    # 256 bytes at most, in hex.
+    var all = szal_all_tools();
+    var i = 0;
+    while (i < vec_len(all)) {
+        var t = vec_get(all, i);
+        if (streq(tool_def_name(szal_tool_def_of(t)), "szal_random_token") == 1) {
+            var r = _call(szal_tool_handler_of(t), "{\"bytes\":18446744073709551615}");
+            assert(str_len(_result_text(r)) >= 512, "random bytes: the most it makes, 256");
+            r = _call(szal_tool_handler_of(t), "{\"bytes\":-1}");
+            assert_eq(str_len(_result_text(r)), 64, "and -1 is the default, 32");
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A negative number is no u64: the argument counts as absent, as with Rust's as_u64(). It has its default,
+# and one that has none is missing.
+fn t_negative_arguments() {
+    _tool_says("szal_base_convert", "{\"value\":\"1\",\"from_base\":-10,\"to_base\":10}",
+        "missing required field: from_base", "from_base");
+    _tool_says("szal_base_convert", "{\"value\":\"1\",\"from_base\":10,\"to_base\":-10}",
+        "missing required field: to_base", "to_base");
+    _tool_says("szal_byte_format", "{\"bytes\":-5}", "missing required field: bytes", "bytes");
+    _tool_says("szal_engine_create", "{\"max_concurrency\":-1}", "\"max_concurrency\": 16", "max_concurrency");
+    _tool_says("szal_engine_create", "{\"global_timeout_ms\":-1}", "\"global_timeout_ms\": null",
+        "global_timeout_ms");
+    _tool_says("szal_result_inspect", "{\"result_json\":\"{\\\"total_duration_ms\\\":-1}\"}",
+        "\"total_duration_ms\": 0", "total_duration_ms");
+    _tool_says("szal_flow_create", "{\"name\":\"f\",\"mode\":\"dag\",\"timeout_ms\":-1}",
+        "\"timeout_ms\": null", "a flow's timeout_ms");
+    _tool_says("szal_step_create", "{\"name\":\"s\",\"timeout_ms\":-1}", "\"timeout_ms\": 30000",
+        "a step's timeout_ms");
+    _tool_says("szal_step_create", "{\"name\":\"s\",\"max_retries\":-1,\"retry_delay_ms\":7}",
+        "\"retry_delay_ms\": 1000", "without max_retries the delay is not read");
+    _tool_says("szal_step_create", "{\"name\":\"s\",\"max_retries\":-1}", "\"max_retries\": 0", "max_retries");
+    _tool_says("szal_step_create", "{\"name\":\"s\",\"max_retries\":1,\"retry_delay_ms\":-1}",
+        "\"retry_delay_ms\": 1000", "retry_delay_ms");
+    _tool_says("szal_port_check", "{\"port\":-1}", "missing required field: port", "port");
+    _tool_says("szal_uuid", "{\"count\":-1}", "-", "count");
+    assert_eq(_tool_items("szal_uuid", "{\"count\":-1}"), 0, "count: one UUID, which is no array");
     return 0;
 }
 
@@ -374,27 +827,162 @@ fn t_group_registers() {
     return 0;
 }
 
+fn _http_answer(url) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"url\": \"");
+    str_builder_add_cstr(sb, url);
+    str_builder_add_cstr(sb, "\"}");
+    return bayan_json_v_parse(_result_text(_call(&_http_handler, str_cstr(str_builder_build(sb)))));
+}
+fn _http_int(answer, key) { return bayan_json_v_int(bayan_json_v_obj_get_by_cstr(answer, key)); }
+
+# A stand-in for curl. It answers with its own arguments, and by the end of the URL as curl may.
+fn _stand_in_curl() {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "#!/bin/sh\nfor u; do :; done\ncase \"$u\" in\n");
+    str_builder_add_cstr(sb, "*/lines) printf 'HTTP/1.1 201 Created\\r\\nA: b\\r\\n\\r\\none\\r\\ntwo\\n\\nend\\n\\n201' ;;\n");
+    str_builder_add_cstr(sb, "*/large) trap '' PIPE; printf 'HTTP/1.1 206 Partial Content\\r\\n\\r\\n'; i=0\n");
+    str_builder_add_cstr(sb, "  while [ $i -lt 700 ]; do printf '%0100d' 7 2>/dev/null; i=$((i+1)); done\n");
+    str_builder_add_cstr(sb, "  echo 'curl: (23) could not write' >&2; exit 23 ;;\n");
+    str_builder_add_cstr(sb, "*/refused) printf '\\n000'; echo 'curl: (7) refused' >&2; exit 7 ;;\n");
+    str_builder_add_cstr(sb, "*/warned) printf 'HTTP/1.1 204 No Content\\r\\n\\r\\n\\n204'; echo 'a warning' >&2 ;;\n");
+    str_builder_add_cstr(sb, "*/silent) printf 'HTTP/1.1 203 OK\\r\\n\\r\\n\\n203'; exit 1 ;;\n");
+    str_builder_add_cstr(sb, "*/edge-*) trap '' PIPE; printf 'HTTP/1.1 206 Partial Content\\r\\n\\r\\n'\n");
+    str_builder_add_cstr(sb, "  printf \"%0${u##*-}d\\n206\" 7 2>/dev/null ;;\n");
+    str_builder_add_cstr(sb, "*/unsent) exit 2 ;;\n*/unsaid) printf '\\n000'; exit 5 ;;\n");
+    str_builder_add_cstr(sb, "*) printf '\\n%s\\n\\n200' \"$*\" ;;\nesac\n");
+    var sh = str_builder_build(sb);
+    file_write_all("szal_fbin/curl", str_data(sh), str_len(sh));
+    return sys_chmod("szal_fbin/curl", 493);
+}
+
+# What szal_http gives curl and makes of its answer. The PATH that finds the stand-in is this program's
+# own, so the program runs itself again with it.
+fn _http_curl_child() {
+    var r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": 18446744073709551615}");
+    if (str_contains(_result_text(r), str_from("--max-time 9223372036854775807 ")) == 0) { return 1; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\"}");
+    if (str_contains(_result_text(r), str_from("--max-time 30 ")) == 0) { return 2; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": -1}");
+    if (str_contains(_result_text(r), str_from("--max-time 30 ")) == 0) { return 3; }
+    # One URL, as it was given, and a body that is never a file's name.
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/[1-9]?a[b]={c}\", \"body\": \"@VERSION\"}");
+    if (str_contains(_result_text(r), str_from(" -g ")) == 0) { return 4; }
+    if (str_contains(_result_text(r), str_from("--data-raw @VERSION http://example.com/[1-9]?a[b]={c}")) == 0) { return 5; }
+    if (str_contains(_result_text(r), str_from(" -d ")) == 1) { return 6; }
+    # What comes back: the header lines without their CR, then the body, as Rust's str::lines has it.
+    r = _http_answer("http://example.com/lines");
+    if (_http_int(r, "status_code") != 201) { return 10; }
+    if (bayan_json_v_arr_len(bayan_json_v_obj_get_by_cstr(r, "headers")) != 2) { return 11; }
+    if (str_eq_cstr(bayan_json_v_str(bayan_json_v_arr_get(bayan_json_v_obj_get_by_cstr(r, "headers"), 1)), "A: b") == 0) { return 12; }
+    if (str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(r, "body")), "one\ntwo\n\nend\n") == 0) { return 13; }
+    # An answer past 64 KiB: the status is there, and the body as far as it was kept.
+    r = _http_answer("http://example.com/large");
+    if (_http_int(r, "status_code") != 206) { return 14; }
+    if (str_len(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(r, "body"))) != 65536 - 32) { return 15; }
+    # curl's own failure is an error, and its warning is none.
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/refused\"}");
+    if (str_eq_cstr(_result_text(r), "curl failed: curl: (7) refused\n") == 0) { return 16; }
+    if (str_contains(r, str_from("\"error_code\":\"io_error\"")) == 0) { return 17; }
+    if (_http_int(_http_answer("http://example.com/warned"), "status_code") != 204) { return 18; }
+    if (_http_int(_http_answer("http://example.com/silent"), "status_code") != 203) { return 19; }
+    # `-X HEAD` alone makes curl wait for a body.
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"method\": \"HEAD\"}");
+    if (str_contains(_result_text(r), str_from("-X HEAD -I -o /dev/null --max-time 30 -D - ")) == 0) { return 20; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\"}");
+    if (str_contains(_result_text(r), str_from("-X GET --max-time 30 -D - ")) == 0) { return 21; }
+    # Without a status no server answered, whatever curl says about it.
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/unsent\"}");
+    if (str_eq_cstr(_result_text(r), "curl failed: exit code 2") == 0) { return 22; }
+    if (str_contains(r, str_from("\"error_code\":\"io_error\"")) == 0) { return 23; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/unsaid\"}");
+    if (str_eq_cstr(_result_text(r), "curl failed: exit code 5") == 0) { return 24; }
+    # An empty body is none, so HEAD may have one.
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"method\": \"HEAD\", \"body\": \"\"}");
+    if (str_contains(_result_text(r), str_from("-X HEAD -I -o /dev/null --max-time 30 -D - http://example.com/")) == 0) { return 25; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"method\": \"POST\", \"body\": \"\"}");
+    if (str_contains(_result_text(r), str_from("-D - --data-raw  http://example.com/")) == 0) { return 26; }
+    # The headers take 32 bytes and the status line 4: from a body of 65500 bytes on, the answer fills the
+    # buffer. All of the body is there up to 65504 bytes, and never a part of the status.
+    var len = 65499;
+    while (len < 65507) {
+        var eb = str_builder_new();
+        str_builder_add_cstr(eb, "http://example.com/edge-");
+        str_builder_add_int(eb, len);
+        r = _http_answer(str_cstr(str_builder_build(eb)));
+        var body = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(r, "body"));
+        var want = len;
+        if (want > 65504) { want = 65504; }
+        if (_http_int(r, "status_code") != 206 || str_len(body) != want) { return 27; }
+        if (len <= 65504 && load8(str_data(body) + len - 1) != 55) { return 28; }
+        len = len + 1;
+    }
+    # The rate is the host's, whatever stands around it in the URL. Ten a second come back, so the
+    # allowance is used up again before each try.
+    var past = 0;
+    while (past < 5) {
+        while (szal_pool_check_http(szal_net_pool(), "example.org") == 1) { }
+        r = _call(&_http_handler, "{\"url\": \"http://u@EXAMPLE.org.:81/\"}");
+        if (str_eq_cstr(_result_text(r), "rate limit exceeded for host: EXAMPLE.org.") == 1) { return 0; }
+        past = past + 1;
+    }
+    return 7;
+}
+fn t_http_curl() {
+    assert_eq(xmkdir("szal_fbin", 493), 0, "a directory");
+    assert_eq(_stand_in_curl(), 0, "with a curl in it");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "PATH=");
+    str_builder_add_cstr(sb, _mcp_getcwd());
+    str_builder_add_cstr(sb, "/szal_fbin");
+    var a = vec_new();
+    vec_push(a, "/proc/self/exe");
+    var env = vec_new();
+    vec_push(env, str_cstr(str_builder_build(sb)));
+    vec_push(env, "SZAL_NET_TEST=http-curl");
+    assert_eq(exec_env(a, env), 0, "what curl is given, what comes of its answer, and the rate");
+    sys_unlink("szal_fbin/curl");
+    assert_eq(sys_rmdir("szal_fbin"), 0, "and it is gone");
+    return 0;
+}
+
 fn main() {
     alloc_init();
+    if (getenv("SZAL_NET_TEST") != 0) { return _http_curl_child(); }
 
     test_group("szal_http SSRF guard");
     t_http_file_url();
     t_http_localhost();
     t_http_metadata();
     t_http_private();
+    t_http_host_forms();
+    t_http_host_two_ats();
+    t_http_host_ipv6();
+    t_http_host_bad();
+    t_http_refusals();
     t_http_missing();
+    t_http_header_names();
+    t_http_methods();
+    t_http_token();
+    t_http_head_body();
+    t_http_cut_status();
+    t_http_curl();
+    t_nul();
 
     test_group("szal_dns_lookup");
     t_dns_localhost();
     t_dns_invalid();
+    t_dns_option();
 
     test_group("szal_port_check");
     t_port_closed();
     t_port_invalid();
+    t_port_timeout_default();
 
     test_group("szal_url_encode");
     t_url_encode();
     t_url_decode();
+    t_url_decode_utf8();
     t_url_roundtrip();
 
     test_group("aggregator + registration");
@@ -406,6 +994,10 @@ fn main() {
     test_group("arguments the stdlib refuses, every tool");
     t_args_refused_everywhere();
 
+    test_group("a u64 past i64 in an argument");
+    t_u64_arguments();
+    t_negative_arguments();
+
     test_group("condition parser beside every tool module");
     t_condition_parens();
 
@@ -414,4 +1006,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

@@ -1,4 +1,7 @@
-# Szal — Roadmap
+# Szal — Roadmap of the Rust crate
+
+> This is the Rust crate's roadmap, as it stood at 1.2.0. The Cyrius port's is
+> [`development/roadmap.md`](development/roadmap.md), which carries over what was planned here.
 
 ## v1.2 — Released (2026-06-10)
 

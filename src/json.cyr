@@ -1,0 +1,125 @@
+# json.cyr — what szal needs around the stdlib's JSON (bayan): text that is UTF-8, and u64 numbers.
+#
+# From bayan 1.11.2 (cyrius 6.7.19) a JSON string holding bytes that are not UTF-8 does not parse, and
+# an integer in 2^63 .. 2^64-1 is a number of its own kind (JTAG_UINT) beside JTAG_INT. Rust had both
+# by construction: a String is UTF-8, and its timeouts and counts are u64.
+#
+#   - _szal_json_build writes what _szal_json_parse and any other JSON reader can read back. A step's
+#     error, a program's output or a file's name can hold any byte; bayan writes them as they are.
+#   - _szal_json_is_u64 / _szal_json_int read a u64 field; a number past i64 is the largest i64, which is
+#     what szal's u64::MAX already is ("no limit" for a timeout, parity-notes §1 and §2). _szal_json_u32
+#     reads a u32 field (a count of retries, a version), of which the largest is 4294967295.
+#
+# Usage: include "src/json.cyr" before every other src/ module that reads or writes JSON.
+# Requires: lib/str.cyr (Str, builder), lib/bayan.cyr.
+
+# The UTF-8 character at d[i], for a text of n bytes (i < n): its length, 1 to 4, or 0 - k when the k
+# bytes there (1 to 3) are none. k counts the bytes that still could have begun one, so a character cut
+# short is one bad sequence and not several: the rule of Rust's String::from_utf8_lossy and of the
+# Unicode Standard (table 3-7, "substitution of maximal subparts").
+fn _szal_utf8_step(d, i, n) {
+    var c = load8(d + i);
+    if (c < 0x80) { return 1; }
+    if (c < 0xC2 || c > 0xF4) { return 0 - 1; }
+    var len = 2;
+    if (c >= 0xE0) { len = 3; }
+    if (c >= 0xF0) { len = 4; }
+    # The range of the second byte leaves out overlong forms, surrogates and values past U+10FFFF.
+    var lo = 0x80;
+    var hi = 0xBF;
+    if (c == 0xE0) { lo = 0xA0; }
+    if (c == 0xED) { hi = 0x9F; }
+    if (c == 0xF0) { lo = 0x90; }
+    if (c == 0xF4) { hi = 0x8F; }
+    var k = 1;
+    while (k < len) {
+        if (i + k >= n) { return 0 - k; }
+        var b = load8(d + i + k);
+        if (b < lo || b > hi) { return 0 - k; }
+        lo = 0x80;
+        hi = 0xBF;
+        k = k + 1;
+    }
+    return len;
+}
+
+# The offset of the first byte of d[0 .. n) that is not UTF-8, from offset i on, or n when there is none.
+fn _szal_utf8_bad(d, i, n) {
+    while (i < n) {
+        if (i + 8 <= n && (load64(d + i) & 0x8080808080808080) == 0) {
+            i = i + 8;
+        } else {
+            var k = _szal_utf8_step(d, i, n);
+            if (k < 0) { return i; }
+            i = i + k;
+        }
+    }
+    return n;
+}
+
+# 1 when the Str `s` is UTF-8 throughout, else 0.
+fn _szal_utf8_ok(s) {
+    if (_szal_utf8_bad(str_data(s), 0, str_len(s)) == str_len(s)) { return 1; }
+    return 0;
+}
+
+# `s` with every sequence that is not UTF-8 replaced by U+FFFD, as Rust's String::from_utf8_lossy; `s`
+# itself when there is none.
+fn _szal_utf8_lossy(s) {
+    var d = str_data(s);
+    var n = str_len(s);
+    var at = _szal_utf8_bad(d, 0, n);
+    if (at == n) { return s; }
+    var sb = str_builder_new();
+    var from = 0;
+    while (at < n) {
+        if (at > from) { str_builder_add(sb, str_new(d + from, at - from)); }
+        str_builder_add_cstr(sb, "\xEF\xBF\xBD");
+        from = at - _szal_utf8_step(d, at, n);
+        at = _szal_utf8_bad(d, from, n);
+    }
+    if (n > from) { str_builder_add(sb, str_new(d + from, n - from)); }
+    return str_builder_build(sb);
+}
+
+# The JSON text (Str) of the json_v `v`, UTF-8 throughout. 0 when bayan could not build it.
+fn _szal_json_build(v) {
+    var s = bayan_json_v_build(v);
+    if (s == 0) { return 0; }
+    return _szal_utf8_lossy(s);
+}
+
+# Parse JSON text (Str) that szal wrote, or 0. Text written before 2.4.0 can hold bytes that are not
+# UTF-8; they read as U+FFFD, so a stored flow or record is not lost to them.
+fn _szal_json_parse(s) {
+    return bayan_json_v_parse(_szal_utf8_lossy(s));
+}
+
+# 1 when `v` is an integer, in i64 or a u64 past it, else 0.
+fn _szal_json_is_int(v) {
+    if (bayan_json_v_is_int(v) == 1) { return 1; }
+    if (bayan_json_v_is_uint(v) == 1) { return 1; }
+    return 0;
+}
+
+# 1 when `v` is an integer a u64 or u32 field of Rust's can take: 0 or more. A negative one leaves the
+# field as if it were absent, as a string there does: Rust's `as_u64()` answers None for both.
+fn _szal_json_is_u64(v) {
+    if (_szal_json_is_int(v) == 0) { return 0; }
+    if (_szal_json_int(v) < 0) { return 0; }
+    return 1;
+}
+
+# The value of an integer _szal_json_is_int or _szal_json_is_u64 accepted; a u64 past i64 reads as the
+# largest i64.
+fn _szal_json_int(v) {
+    if (bayan_json_v_is_uint(v) == 1) { return 0x7FFFFFFFFFFFFFFF; }
+    return bayan_json_v_int(v);
+}
+
+# The value of a u32 field from an integer _szal_json_is_u64 accepted: one past u32 reads as 4294967295.
+fn _szal_json_u32(v) {
+    var n = _szal_json_int(v);
+    if (n > 0xFFFFFFFF) { return 0xFFFFFFFF; }
+    return n;
+}

@@ -22,6 +22,8 @@ include "lib/assert.cyr"
 include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
+include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/bus.cyr"
 
 # Does Str s contain the cstr substring `needle`? Small helper for to_json
@@ -154,6 +156,15 @@ fn main() {
     assert_eq(contains_cstr(jzjson, "\"duration_ms\":null"), 0, "Some(0) duration_ms is NOT null");
     assert_eq(event_duration_set(jz), 1, "duration marked present after explicit 0");
 
+    test_group("event_to_json — text that is not UTF-8");
+    var jb = event_step_failed(str_from("b\xFFild"), str_from("id-1"), str_from("caf\xE9: no such file"), 1);
+    var jbjson = event_to_json(jb);
+    assert_eq(contains_cstr(jbjson, "\"step_name\":\"b\xEF\xBF\xBDild\""), 1, "U+FFFD for the byte in a name");
+    assert_eq(contains_cstr(jbjson, "\"error\":\"caf\xEF\xBF\xBD: no such file\""), 1, "and in an error");
+    assert(bayan_json_v_parse(jbjson) != 0, "a JSON reader takes it");
+    var jg = event_to_json(event_flow_failed(str_from("caf\xC3\xA9"), str_from("e")));
+    assert_eq(contains_cstr(jg, "\"flow_name\":\"caf\xC3\xA9\""), 1, "a name that is UTF-8 stays");
+
     test_group("event_status mapping");
     assert_streq(event_status(SZAL_FLOW_COMPLETED), "ok", "status flow_completed");
     assert_streq(event_status(SZAL_STEP_COMPLETED), "ok", "status step_completed");
@@ -176,4 +187,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

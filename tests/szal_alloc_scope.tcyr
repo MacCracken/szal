@@ -1,0 +1,355 @@
+# szal_alloc_scope.tcyr — what szal keeps for the life of the process survives a caller's alloc scope.
+#
+# From cyrius 6.7.19 a caller can send every alloc() of a call to an arena of its own (alloc_push /
+# alloc_pop) and reset that arena afterwards. szal keeps a network pool, a tenant registry and limiter,
+# and three storage vtables in globals. Each case makes the FIRST use inside such a scope, takes the
+# arena back and overwrites it, then uses the same thing again. Through szal 2.3.3 the globals pointed
+# into the arena by then.
+# The cases that start a thread, or open all 16 scopes, are those where alloc_push refuses: what szal
+# keeps must then still be given back to the allocator that made it.
+#
+# Each case runs in a forked child, because the first use is the point and a failure is a crash.
+#
+#   cyrius build --strict --no-deps tests/szal_alloc_scope.tcyr build/test_alloc_scope
+#   ./build/test_alloc_scope
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/trait.cyr"
+include "lib/assert.cyr"
+include "lib/io.cyr"
+include "lib/bayan.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+include "lib/sakshi.cyr"
+include "lib/patra.cyr"
+include "src/vendor/majra.cyr"
+include "src/json.cyr"
+include "src/error.cyr"
+include "src/state.cyr"
+include "src/uuid.cyr"
+include "src/step.cyr"
+include "src/flow.cyr"
+include "src/engine_result.cyr"
+include "src/storage.cyr"
+include "src/sql_store.cyr"
+include "src/mcp_pool.cyr"
+include "src/mcp_tenant.cyr"
+
+var _scope = 0;
+
+# Open the caller's scope over a fresh arena.
+fn _scope_open() {
+    _scope = arena_allocator(1048576);
+    return alloc_push(_scope);
+}
+
+# Close it, take the arena back and fill it, as the caller's next request would. szal must have left no
+# scope of its own open: a second alloc_pop then has nothing to close.
+fn _scope_close() {
+    alloc_pop();
+    if (alloc_pop() == 0) { sys_exit_group(90); }
+    reset_via(_scope);
+    var i = 0;
+    while (i < 4096) {
+        var p = alloc_via(_scope, 128);
+        if (p == 0) { return 0; }
+        memset(p, 0x5A, 128);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# "<prefix><n>" as a fresh cstr in whatever alloc() serves.
+fn _key(prefix, n) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, prefix);
+    str_builder_add_int(sb, n);
+    return str_cstr(str_builder_build(sb));
+}
+
+# The network pool: built in one scope, its HTTP bucket map grown past 16 hosts in another.
+fn _case_pool() {
+    _scope_open();
+    var first = szal_pool_check_http(szal_net_pool(), "a.example");
+    _scope_close();
+    if (first != 1) { return 1; }
+    if (szal_pool_check_http(szal_net_pool(), "a.example") != 1) { return 2; }
+    if (szal_pool_check_dns(szal_net_pool(), "a.example") != 1) { return 3; }
+    if (szal_pool_check_port(szal_net_pool(), "10.0.0.1:80") != 1) { return 4; }
+    _scope_open();
+    var i = 0;
+    while (i < 40) {
+        szal_pool_check_http(szal_net_pool(), _key("host-", i));
+        i = i + 1;
+    }
+    _scope_close();
+    # a.example keeps its bucket: 50 in the burst, 2 of them spent above.
+    var left = 0;
+    i = 0;
+    while (i < 60) {
+        left = left + szal_pool_check_http(szal_net_pool(), "a.example");
+        i = i + 1;
+    }
+    if (left < 48 || left > 50) { return 5; }
+    i = 0;
+    while (i < 40) {
+        if (szal_pool_check_http(szal_net_pool(), _key("host-", i)) != 1) { return 6; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# With all 16 scopes in use alloc_push refuses, and szal must not close one of the caller's instead.
+fn _case_deep() {
+    var al = arena_allocator(1048576);
+    var i = 0;
+    while (i < 16) {
+        if (alloc_push(al) != 0) { return 99; }
+        i = i + 1;
+    }
+    szal_pool_check_http(szal_network_pool_new(), "a.example");
+    tenant_registry_new();
+    var open = 0;
+    while (alloc_pop() == 0) { open = open + 1; }
+    return 16 - open;
+}
+
+# 40 tenants "tenant-0" to "tenant-39", in whatever alloc() serves: a vec of contexts.
+fn _forty_tenants() {
+    var ctxs = vec_new();
+    var i = 0;
+    while (i < 40) {
+        vec_push(ctxs, tenant_ctx_new(str_from(_key("tenant-", i)), 0, tenant_quota_new(f64_from(1), 1), 0));
+        i = i + 1;
+    }
+    return ctxs;
+}
+
+# How many of `ctxs` the global registry does not answer with.
+fn _lost(ctxs) {
+    var lost = 0;
+    var i = 0;
+    while (i < vec_len(ctxs)) {
+        if (tenant_get(tenant_registry(), str_from(_key("tenant-", i))) != vec_get(ctxs, i)) { lost = lost + 1; }
+        i = i + 1;
+    }
+    return lost;
+}
+
+# Take blocks of every size class off the freelist and fill them: a block that went back to it while
+# something still points there is among them.
+fn _freelist_fill() {
+    var size = 16;
+    while (size <= 4096) {
+        var i = 0;
+        while (i < 64) {
+            memset(fl_alloc(size), 0x5A, size);
+            i = i + 1;
+        }
+        size = size * 2;
+    }
+    return 0;
+}
+
+fn _no_work(x) { return 0; }
+
+# Start a thread and wait for its end. alloc_push refuses from then on.
+fn _start_a_thread() {
+    thread_join(thread_create(&_no_work, 0));
+    return alloc_push(fl_allocator());
+}
+
+# The tenant registry and limiter: first asked about an unknown tenant, then 40 registered, in scopes.
+fn _case_tenant() {
+    _scope_open();
+    var q_t, q_v = check_tenant_quota(str_from("nobody"));
+    _scope_close();
+    if (q_t != Ok) { return 1; }
+    var ctxs = _forty_tenants();
+    _scope_open();
+    var i = 0;
+    while (i < 40) {
+        tenant_register(tenant_registry(), vec_get(ctxs, i));
+        i = i + 1;
+    }
+    q_t, q_v = check_tenant_quota(str_from("tenant-7"));
+    _scope_close();
+    if (q_t != Ok) { return 2; }
+    if (_lost(ctxs) != 0) { return 3; }
+    i = 0;
+    while (i < 40) {
+        q_t, q_v = check_tenant_quota(str_from(_key("tenant-", i)));
+        if (q_t != Ok) { return 4; }
+        i = i + 1;
+    }
+    tenant_deregister(tenant_registry(), str_from("tenant-7"));
+    if (tenant_get(tenant_registry(), str_from("tenant-7")) != 0) { return 5; }
+    return 0;
+}
+
+# The same registry, first used after a thread has started. A tenant it loses would have no limit.
+fn _case_tenant_after_thread() {
+    if (_start_a_thread() == 0) { return 1; }
+    var ctxs = _forty_tenants();
+    var i = 0;
+    while (i < 40) {
+        tenant_register(tenant_registry(), vec_get(ctxs, i));
+        i = i + 1;
+    }
+    _freelist_fill();
+    if (_lost(ctxs) != 0) { return 2; }
+    # 500 in the burst and 100 a second: 1,000 calls at once cannot all pass.
+    var refused = 0;
+    i = 0;
+    while (i < 1000) {
+        var q_t, q_v = check_tenant_quota(str_from("tenant-39"));
+        if (q_t != Ok) { refused = refused + 1; }
+        i = i + 1;
+    }
+    if (refused == 0) { return 3; }
+    return 0;
+}
+
+# The same registry, made and filled with all 16 scopes open.
+fn _case_tenant_deep() {
+    var ctxs = _forty_tenants();
+    var al = arena_allocator(1048576);
+    var i = 0;
+    while (i < 16) {
+        if (alloc_push(al) != 0) { return 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 40) {
+        tenant_register(tenant_registry(), vec_get(ctxs, i));
+        i = i + 1;
+    }
+    while (alloc_pop() == 0) { }
+    reset_via(al);
+    i = 0;
+    while (i < 4096) {
+        memset(alloc_via(al, 128), 0x5A, 128);
+        i = i + 1;
+    }
+    _freelist_fill();
+    if (_lost(ctxs) != 0) { return 2; }
+    return 0;
+}
+
+# No memory for the bigger map 40 tenants need: the process ends, with status 1.
+fn _case_tenant_no_memory() {
+    var ctxs = _forty_tenants();
+    tenant_registry();
+    fl_fail_after(0);
+    var i = 0;
+    while (i < 40) {
+        tenant_register(tenant_registry(), vec_get(ctxs, i));
+        i = i + 1;
+    }
+    return 2;
+}
+
+# The network pool, first used after a thread has started: its bucket map grows past 16 hosts.
+fn _case_pool_after_thread() {
+    if (_start_a_thread() == 0) { return 1; }
+    var i = 0;
+    while (i < 60) {
+        szal_pool_check_http(szal_net_pool(), "a.example");
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 40) {
+        if (szal_pool_check_http(szal_net_pool(), _key("host-", i)) != 1) { return 2; }
+        i = i + 1;
+    }
+    _freelist_fill();
+    # a.example has spent its 50, and 10 come back each second. A bucket that was lost has 50 again.
+    var passed = 0;
+    i = 0;
+    while (i < 60) {
+        passed = passed + szal_pool_check_http(szal_net_pool(), "a.example");
+        i = i + 1;
+    }
+    if (passed > 40) { return 3; }
+    return 0;
+}
+
+# The in-memory workflow store: a store made in a scope is the caller's to lose, its vtable is not.
+fn _case_workflow_storage() {
+    _scope_open();
+    in_memory_storage_new();
+    _scope_close();
+    var st = in_memory_storage_new();
+    var f = flow_new(str_from("deploy"), FLOW_SEQUENTIAL);
+    in_memory_storage_insert(st, f);
+    if (workflow_storage_get_by_name(st, str_from("deploy")) != f) { return 1; }
+    if (vec_len(workflow_storage_list(st)) != 1) { return 2; }
+    return 0;
+}
+
+# The in-memory execution store.
+fn _case_execution_store() {
+    _scope_open();
+    in_memory_execution_store_new();
+    _scope_close();
+    var es = in_memory_execution_store_new();
+    if (vec_len(execution_store_list(es, 0)) != 0) { return 1; }
+    if (execution_store_get(es, str_from("none")) != 0) { return 2; }
+    return 0;
+}
+
+# The SQL store's adapter.
+fn _case_sql_sink() {
+    _scope_open();
+    sqlite_store_engine_sink(0);
+    _scope_close();
+    var vt = load64(sqlite_store_engine_sink(0));
+    if (load64(vt + ES_SAVE * 8) != &_sql_es_save) { return 1; }
+    if (load64(vt + ES_GET * 8) != &_sql_es_get) { return 2; }
+    if (load64(vt + ES_LIST * 8) != &_sql_es_list) { return 3; }
+    if (load64(vt + ES_REMOVE * 8) != &_sql_es_remove) { return 4; }
+    return 0;
+}
+
+# Run `fp` in a forked child: its exit code, or 1000 + the signal that ended it.
+fn _forked(fp) {
+    var pid = sys_fork();
+    if (pid == 0) { sys_exit_group(fncall0(fp)); }
+    var st[8];
+    store64(&st, 0);
+    sys_waitpid(pid, &st, 0);
+    if (WIFSIGNALED(load32(&st)) == 1) { return 1000 + WTERMSIG(load32(&st)); }
+    return WEXITSTATUS(load32(&st));
+}
+
+fn main() {
+    alloc_init();
+    test_group("first use inside a caller's alloc scope");
+    assert_eq(_forked(&_case_pool), 0, "network pool");
+    assert_eq(_forked(&_case_deep), 0, "under 16 open scopes");
+    assert_eq(_forked(&_case_tenant), 0, "tenant registry and limiter");
+    assert_eq(_forked(&_case_tenant_deep), 0, "tenant registry under 16 open scopes");
+    assert_eq(_forked(&_case_workflow_storage), 0, "workflow storage vtable");
+    assert_eq(_forked(&_case_execution_store), 0, "execution store vtable");
+    assert_eq(_forked(&_case_sql_sink), 0, "SQL store adapter vtable");
+    test_group("first use after a thread has started");
+    assert_eq(_forked(&_case_tenant_after_thread), 0, "tenant registry and limiter");
+    assert_eq(_forked(&_case_pool_after_thread), 0, "network pool");
+    test_group("no memory");
+    assert_eq(_forked(&_case_tenant_no_memory), 1, "a tenant that cannot be registered ends the process");
+    var rc = assert_summary();
+    return rc;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

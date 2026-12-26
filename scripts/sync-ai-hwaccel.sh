@@ -23,6 +23,10 @@
 # only cached_registry_new / cached_get / reg_profiles / count_satisfying / reg_count_by_family /
 # reg_has_accelerator / requirement_name. If szal ever reaches those paths, fix it upstream.
 #
+# Not every release can be taken: 2.6.0's `_hex_digit` (reads a digit) and the stdlib patra's (writes
+# one) are the same name, and szal links both, so szal 2.4.0 vendors 2.5.7. The scan names such a
+# clash, and `cyrius build --strict` refuses it.
+#
 # After a sync, re-run `scripts/scan-collisions.sh --check` and the full suite.
 #
 # Usage (from the szal root): scripts/sync-ai-hwaccel.sh [ai-hwaccel-checkout] [tag]

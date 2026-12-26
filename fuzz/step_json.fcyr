@@ -43,6 +43,7 @@ include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -479,4 +480,4 @@ fn main() {
 }
 
 var rc = main();
-syscall(60, rc);
+sys_exit_group(rc);

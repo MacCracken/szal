@@ -103,17 +103,17 @@ fn _base_convert_handler(args, claims) {
         return str_data(e);
     }
     var fv = bayan_json_v_obj_get_by_cstr(o, "from_base");
-    if (bayan_json_v_is_int(fv) == 0) {
+    if (_szal_json_is_u64(fv) == 0) {
         var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: from_base"));
         return str_data(e2);
     }
     var tv = bayan_json_v_obj_get_by_cstr(o, "to_base");
-    if (bayan_json_v_is_int(tv) == 0) {
+    if (_szal_json_is_u64(tv) == 0) {
         var e3 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: to_base"));
         return str_data(e3);
     }
-    var from = bayan_json_v_int(fv);
-    var to = bayan_json_v_int(tv);
+    var from = _szal_json_int(fv);
+    var to = _szal_json_int(tv);
     if (_valid_base(from) == 0 || _valid_base(to) == 0) {
         var eb = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("supported bases: 2, 8, 10, 16"));
         return str_data(eb);
@@ -159,11 +159,11 @@ fn _byte_format_handler(args, claims) {
     var o = _conv_parse_args(args);
     if (o == 0) { return szal_args_error(args); }
     var bv = bayan_json_v_obj_get_by_cstr(o, "bytes");
-    if (bayan_json_v_is_int(bv) == 0) {
+    if (_szal_json_is_u64(bv) == 0) {
         var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: bytes"));
         return str_data(e);
     }
-    var bytes = bayan_json_v_int(bv);
+    var bytes = _szal_json_int(bv);
 
     var divisor = 1;
     var unit = "B";
@@ -193,17 +193,24 @@ fn _byte_format_handler(args, claims) {
 
 # --- duration format ---
 
+# The whole seconds in the f64 `secs`, as Rust's `secs as u64`: the fraction is cut off and a negative
+# number is 0. Past i64 it is the largest i64 (parity-notes §1).
+fn _duration_total(secs) {
+    if (f64_lt(secs, f64_from(0)) == 1) { return 0; }
+    return f64_to(secs);
+}
+
 # szal_duration_format. Mirrors DurationFormat::call (conversion_tools.rs 173-216).
 fn _duration_format_handler(args, claims) {
     var o = _conv_parse_args(args);
     if (o == 0) { return szal_args_error(args); }
     var sv = bayan_json_v_obj_get_by_cstr(o, "seconds");
-    if (bayan_json_v_is_int(sv) == 0 && bayan_json_v_is_float(sv) == 0) {
+    if (_szal_json_is_int(sv) == 0 && bayan_json_v_is_float(sv) == 0) {
         var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: seconds"));
         return str_data(e);
     }
-    var total = bayan_json_v_int(sv);
     var secs_f = bayan_json_v_float(sv);
+    var total = _duration_total(secs_f);
 
     var days = total / SZAL_SECS_PER_DAY;
     var hours = (total % SZAL_SECS_PER_DAY) / SZAL_SECS_PER_HOUR;

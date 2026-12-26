@@ -17,14 +17,13 @@ include "lib/fnptr.cyr"
 include "lib/assert.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/uuid.cyr"
 include "src/step.cyr"
 include "src/condition.cyr"
 
-# Parse a JSON cstr into a json_v context. NOTE: JSON parsing MUST go through a helper fn like
-# this — calling bayan_json_v_parse inline in main() trips a toolchain miscompile (6.1.34) where
-# the parser globals read stale and every parse returns 0 (see gotchas).
+# Parse a JSON cstr into a json_v context.
 fn ctx_of(json) {
     return bayan_json_v_parse(str_from(json));
 }
@@ -343,9 +342,18 @@ fn main() {
     var stepsobj = cond_resolve_path(str_from("steps"), bctx2);
     assert_eq(bayan_json_v_obj_len(stepsobj), 1, "only known step in object");
 
+    # serde_json reads an integer past i64 as a number like any other.
+    test_group("numbers past i64");
+    var u = ctx_of("{\"id\": 18446744073709551615, \"n\": 5}");
+    assert(ev("id > 9000000000", u) == 1, "u64::MAX is greater");
+    assert(ev("n < id", u) == 1, "and 5 is less");
+    assert(ev("id == 5", u) == 0, "and not equal to it");
+    assert(ev("id == id", u) == 1, "but to itself");
+    assert(ev("id", u) == 1, "and true by itself");
+
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

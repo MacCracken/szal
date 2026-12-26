@@ -2,16 +2,16 @@
 # szal_cwd, szal_env_get, szal_timestamp.
 #
 # Handlers follow the bote ABI `fn(args_cstr, claims) -> result_cstr` and the porting pattern in
-# docs/development/state.md (cstr/Str parse trap, CO-01, result-envelope shape).
+# docs/development/state.md (cstr/Str parse trap, result-envelope shape).
 #
 # PARITY NOTES:
 # - os/arch: Rust uses `std::env::consts::{OS,ARCH}` (compile-time for the build target). The port
 #   hardcodes "linux"/"x86_64" — exactly what those consts resolve to on szal's 2.0.0 target — and,
 #   from 2.3.3, "agnos" for an `--agnos` build (compile-time too: `CYRIUS_TARGET_AGNOS`). Recorded §14.
 # - cpus on agnos is 0 (Rust's own "unknown"): sched_getaffinity is Linux's #204, which is no agnos
-#   call, and the agnos peer has no CPU count. (Through 2.3.2 the raw #204 reached agnos too.)
-# - timestamp iso8601 is SECOND-precision UTC ("…Z"), not Rust's sub-second RFC3339-with-offset —
-#   the existing chrono limitation (parity-notes; iso8601 can't round-trip subseconds).
+#   call, and lib/syscalls_x86_64_agnos.cyr has no CPU count. (Through 2.3.2 the raw #204 reached agnos too.)
+# - timestamp iso8601 is SECOND-precision UTC ("…Z"), not Rust's sub-second RFC3339-with-offset
+#   (parity-notes §4 and §14).
 #
 # Usage: include AFTER src/mcp.cyr (+ lib/io getenv/file_read_all, lib/chrono iso8601, lib/bayan).
 
@@ -149,16 +149,17 @@ fn _env_get_handler(args, claims) {
     return str_data(r);
 }
 
-# szal_timestamp: current time as iso8601 (second precision) + unix secs/ms.
-# Mirrors Timestamp::call (system_tools.rs 133-145).
+# szal_timestamp: current time as iso8601 (second precision) + unix secs/ms, all three from one reading
+# of the clock. Mirrors Timestamp::call (system_tools.rs 133-145).
 fn _timestamp_handler(args, claims) {
-    var secs = clock_epoch_secs();
+    var ns = clock_epoch_ns();
+    var secs = ns / 1000000000;
     var iso = iso8601(secs);
     var o = bayan_json_v_obj_new();
     var iss = str_from(iso);
     bayan_json_v_obj_set(o, str_from("iso8601"), bayan_json_v_str_new(iss));
     bayan_json_v_obj_set(o, str_from("unix_secs"), bayan_json_v_int_new(secs));
-    bayan_json_v_obj_set(o, str_from("unix_ms"), bayan_json_v_int_new(clock_epoch_ns() / 1000000));
+    bayan_json_v_obj_set(o, str_from("unix_ms"), bayan_json_v_int_new(ns / 1000000));
     var r = szal_result_ok_json(o);
     return str_data(r);
 }

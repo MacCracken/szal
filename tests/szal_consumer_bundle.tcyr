@@ -159,8 +159,8 @@ fn _cb_call_rpc_code(d, name, args_json) {
 # (bote read the FIRST — its schema check passed `count: 3` — and passed the raw text on), and 2.3.0's
 # handlers read bayan's refusal as `{}`: `{count:3,count:3}` answered ONE uuid, isError false. From
 # bote 3.8.6 (szal 2.3.2) a request that names a key twice is refused before dispatch, -32600, so no
-# handler runs. szal's guard still answers what bote passes and bayan refuses: an integer past i64
-# under a key the schema does not name.
+# handler runs. An integer past i64 is a number since bayan 1.11.2 (szal 2.4.0), as in Rust; what bote
+# passes and bayan refuses is a number past the largest double, which Rust refuses too.
 fn t_refused_args(d) {
     var u3 = _cb_call(d, "szal_uuid", "{\"count\":3}");
     assert_eq(_cb_is_error(u3), 0, "szal_uuid {count:3} answers");
@@ -171,8 +171,11 @@ fn t_refused_args(d) {
     assert_eq(_cb_call_rpc_code(d, "szal_json_validate", "{\"json\":\"[1]\",\"json\":\"{}\"}"), 0 - 32600,
         "and one on a required-argument tool");
     var big = _cb_call(d, "szal_uuid", "{\"count\":2,\"zz\":99999999999999999999999}");
-    assert_eq(_cb_is_error(big), 1, "an i64-overflowing value bote passes is a tool error, not defaults");
-    assert(str_eq_cstr(_cb_text(big), "invalid arguments: integer is out of range for i64 at byte 16") == 1,
+    assert_eq(_cb_is_error(big), 0, "an integer past i64 under another key is no error");
+    assert_eq(bayan_json_v_arr_len(_cb_parse(_cb_text(big))), 2, "and count is read: two UUIDs");
+    var huge = _cb_call(d, "szal_uuid", "{\"count\":2,\"zz\":1e400}");
+    assert_eq(_cb_is_error(huge), 1, "a number past the largest double is a tool error, not defaults");
+    assert(str_eq_cstr(_cb_text(huge), "invalid arguments: number out of range at byte 16") == 1,
         "naming bayan's reason and the byte");
     return 0;
 }
@@ -211,4 +214,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

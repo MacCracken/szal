@@ -19,6 +19,7 @@ include "lib/trait.cyr"
 include "lib/assert.cyr"
 include "lib/io.cyr"
 include "lib/bayan.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -165,9 +166,31 @@ fn main() {
     assert(str_eq_cstr(execution_record_finished_at(e2back), "2026-04-03T00:05:00Z"),
     "round-trip finished_at preserved");
 
+    test_group("ExecutionRecord — text that is not UTF-8");
+    var badfr = flow_result_new(str_from("deploy"), 5, 0, 0);
+    var badsr = szal_step_result_new(3, 4, STATUS_FAILED, bayan_json_v_null(), 5, 1);
+    step_result_set_error(badsr, str_from("tail: \xFF"));
+    flow_result_add_step(badfr, badsr);
+    var badrec = execution_record_new(str_from("exec-11"), str_from("d\xE9ploy"), STATE_FAILED, badfr,
+    str_from("2026-04-03T00:00:00Z"), 0);
+    var badjson = execution_record_to_json(badrec);
+    assert(bayan_json_v_parse(badjson) != 0, "any JSON reader takes the text");
+    assert_eq(contains_cstr(badjson, "\"flow_name\":\"d\xEF\xBF\xBDploy\""), 1, "U+FFFD in the flow's name");
+    assert_eq(contains_cstr(badjson, "\"error\":\"tail: \xEF\xBF\xBD\""), 1, "and in a step's error");
+    var badback = execution_record_from_json(badjson);
+    assert(badback != 0, "round-trip parses");
+    assert(execution_record_result(badback) != 0, "keeps its result");
+    assert(str_eq_cstr(step_result_error(flow_result_step_at(execution_record_result(badback), 0)), "tail: �"),
+    "with U+FFFD for the byte");
+    # Written by szal before 2.4.0, the byte itself:
+    var oldjson = str_from("{\"execution_id\":\"e\\u0001\",\"flow_name\":\"d\xE9ploy\",\"state\":\"Failed\",\"result\":null,\"started_at\":\"t\",\"finished_at\":null}");
+    var oldback = execution_record_from_json(oldjson);
+    assert(oldback != 0, "an older record still reads");
+    assert(str_eq_cstr(execution_record_flow_name(oldback), "d�ploy"), "with U+FFFD for the byte");
+
     var rc = assert_summary();
     return rc;
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

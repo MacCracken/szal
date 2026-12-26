@@ -7,6 +7,10 @@
   anywhere is refused before dispatch with `-32600` — and szal 2.3.2 vendors 3.8.9. The decision
   stands unchanged: the handler guard still answers what bote passes and bayan refuses (measured: an
   integer past i64 under a key the schema does not name). Both issues are archived.
+- **Update (2.4.0, 2026-12-24)**: bayan 1.11.7 (cyrius 6.7.24) reads an integer past i64, as Rust does, so
+  that example is a success now. What bote 3.9.0 passes and bayan refuses is a number too large for an
+  f64 (`{"count":2,"zz":1e400}` → `invalid arguments: number out of range at byte 16`), which Rust refuses
+  too. The decision stands; `tests/szal_consumer_bundle.tcyr` keeps the guard covered with that case.
 
 ## Context
 

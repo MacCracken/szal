@@ -34,6 +34,7 @@ include "lib/bayan.cyr"
 include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
+include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"
 include "src/uuid.cyr"
@@ -44,8 +45,7 @@ include "src/condition.cyr"
 include "src/flow.cyr"
 include "src/migration.cyr"
 
-# Parse a JSON cstr into a json_v context through a helper (calling bayan_json_v_parse inline in
-# main trips a 6.1.34 miscompile where the parser globals read stale — see szal_condition.tcyr).
+# Parse a JSON cstr into a json_v context.
 fn ctx_of(json) {
     return bayan_json_v_parse(str_from(json));
 }
@@ -171,4 +171,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);

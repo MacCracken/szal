@@ -21,6 +21,7 @@ include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
 include "lib/log.cyr"
 include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
 include "src/mcp.cyr"
 
 fn _ping(args, claims) {
@@ -113,6 +114,35 @@ fn t_validate_path() {
     assert_eq(is_err_result(szal_validate_path(str_from("../../etc/passwd"))), 1, "traversal rejected");
     assert_eq(is_ok(szal_validate_path(str_from("newfile.txt"))), 1, "new file in cwd ok");
     assert_eq(is_ok(szal_validate_path(str_from("sub/dir/x.txt"))), 1, "nested new file in cwd ok");
+    # The kernel would open `..` here, whatever stands after the NUL.
+    var r3_t, r3_v = szal_validate_path(str_new("..\0x", 4));
+    assert_eq(is_err_result(r3_t), 1, "a NUL byte rejected");
+    assert(str_contains(err_code_of(r3_t, r3_v), str_from("path contains a NUL byte")), "and named");
+    assert_eq(is_err_result(szal_validate_path(str_new("src\0", 4))), 1, "also as the last byte");
+    return 0;
+}
+
+# A string with a NUL byte is found wherever it stands in the arguments, and nothing else is.
+fn t_args_nul() {
+    assert_eq(_mcp_args_nul(szal_args_parse("{\"a\": \"x\\u0000\"}")), 1, "a value");
+    assert_eq(_mcp_args_nul(szal_args_parse("{\"a\": [1, [\"\\u0000x\"]]}")), 1, "in an array in an array");
+    assert_eq(_mcp_args_nul(szal_args_parse("{\"a\": {\"b\": {\"c\": \"x\\u0000y\"}}}")), 1, "in an object in an object");
+    assert_eq(_mcp_args_nul(szal_args_parse("{\"a\": {\"b\\u0000\": 1}}")), 1, "a key");
+    assert_eq(_mcp_args_nul(szal_args_parse("{\"a\": [1, 2.5, true, null, \"\", \"x\"], \"b\": {}}")), 0, "none");
+    return 0;
+}
+
+# A tool's text is UTF-8 whatever the tool put in it, so the client can read the answer.
+fn t_text_utf8() {
+    var r = szal_result_ok(str_from("caf\xE9"));
+    assert(str_eq_cstr(r, "{\"content\":[{\"type\":\"text\",\"text\":\"caf�\"}],\"isError\":false}"), "ok");
+    r = szal_result_error(str_from("\xFF"));
+    assert(str_contains(r, str_from("\"text\":\"�\"")), "error");
+    r = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_from("\xFF"));
+    assert(str_contains(r, str_from("\"text\":\"�\"")), "typed error");
+    var o = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(o, str_from("k"), bayan_json_v_str_new(str_from("\xFF")));
+    assert(bayan_json_v_parse(szal_result_ok_json(o)) != 0, "a json value parses");
     return 0;
 }
 fn t_register() {
@@ -143,6 +173,10 @@ fn main() {
 
     test_group("szal_validate_path security");
     t_validate_path();
+    t_args_nul();
+
+    test_group("text that is not UTF-8");
+    t_text_utf8();
 
     test_group("dispatcher registration");
     t_register();
@@ -152,4 +186,4 @@ fn main() {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+sys_exit_group(exit_code);
