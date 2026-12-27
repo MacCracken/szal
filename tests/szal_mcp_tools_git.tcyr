@@ -165,17 +165,57 @@ fn t_blame_missing() {
     return 0;
 }
 
+# --- a place that is no repository ---
+
+# Every tool answers with git's words. Through 2.4.0 szal_git_status said "clean": true there, and
+# szal_git_branch had no branches.
+fn t_no_repository() {
+    var why = str_from("fatal: not a git repository");
+    var args = "{\"path\": \"/\", \"file\": \"VERSION\"}";
+    assert(str_contains(_result_text(_call(&_git_status_handler, args)), why), "status");
+    assert(str_contains(_result_text(_call(&_git_log_handler, args)), why), "log");
+    assert(str_contains(_result_text(_call(&_git_branch_handler, args)), why), "branch");
+    assert(str_contains(_result_text(_call(&_git_blame_handler, args)), why), "blame");
+    var r = _call(&_git_status_handler, args);
+    var tail = "\"isError\":true,\"_meta\":{\"error_code\":\"io_error\",\"retryable\":true}}";
+    assert(str_ends_with(r, str_from(tail)), "an io_error");
+    return 0;
+}
+
+# A repository without a commit is one: it has no branch to name, and is clean.
+fn t_new_repository() {
+    var al = _call_open();
+    assert_eq(_git_ok(_git_cmd(al, 0, "init", "-q", "szal_new_repo", 0)), 1, "git init");
+    var args = "{\"path\": \"szal_new_repo\"}";
+    var r = _call(&_git_status_handler, args);
+    assert(str_contains(r, str_from("\"isError\":false")), "status is no error");
+    assert(str_contains(_result_text(r), str_from("\"branch\": \"\"")), "without a branch");
+    assert(str_contains(_result_text(r), str_from("\"clean\": true")), "and clean");
+    r = _call(&_git_branch_handler, args);
+    assert(str_contains(r, str_from("\"isError\":false")), "branch is no error");
+    assert(str_contains(_result_text(r), str_from("\"count\": 0")), "and has none");
+    file_write_all("szal_new_repo/a", "x", 1);
+    assert(str_contains(_result_text(_call(&_git_status_handler, args)), str_from("\"untracked\": 1")), "a new file");
+    var rm = vec_new();
+    vec_push(rm, "rm");
+    vec_push(rm, "-rf");
+    vec_push(rm, "szal_new_repo");
+    _proc_run(al, rm, 0, 10000);
+    _call_close(al);
+    return 0;
+}
+
 # --- path ---
 
-# With a `path` that cannot be entered git must not answer for the repository szal runs in. status and
-# branch read a failed git as no output, as in Rust; the others report it.
+# With a `path` that cannot be entered git must not answer for the repository szal runs in, and every tool
+# says why. Through 2.4.0 status and branch read a failed git as no output, as in Rust.
 fn t_path_missing() {
     var why = str_from("git could not be started: its working directory cannot be entered (errno 2)");
     var args = "{\"path\": \"/no/such/repository\", \"file\": \"VERSION\"}";
-    assert(str_contains(_result_text(_call(&_git_status_handler, args)), str_from("\"branch\": \"\"")), "status");
+    assert(str_contains(_call(&_git_status_handler, args), why), "status");
     assert(str_contains(_call(&_git_log_handler, args), why), "log");
     assert(str_contains(_call(&_git_diff_handler, args), why), "diff");
-    assert(str_contains(_result_text(_call(&_git_branch_handler, args)), str_from("\"current\": \"\"")), "branch");
+    assert(str_contains(_call(&_git_branch_handler, args), why), "branch");
     assert(str_contains(_call(&_git_blame_handler, args), why), "blame");
     return 0;
 }
@@ -228,6 +268,10 @@ fn main() {
     t_blame_bad_option();
     t_blame_traversal();
     t_blame_missing();
+
+    test_group("a place that is no repository");
+    t_no_repository();
+    t_new_repository();
 
     test_group("path and NUL bytes");
     t_path_missing();

@@ -1,0 +1,784 @@
+# szal_tool_limits.tcyr — a tool call past a limit is a plain error, and one at the limit is answered: every
+# limit of src/bounds.cyr from both sides, through the tools' handlers, on a stack of 1 MiB. And the calls
+# whose time grew with the square of their length, each held to a few seconds.
+#
+# Through 2.4.0 the calls below ended their host (szal_math_eval, szal_flow_validate), took gigabytes
+# (szal_json_path, szal_flow_create), ended the calling thread (szal_text_replace, szal_text_join,
+# szal_template_render) or held it up for up to a minute and more (szal_json_diff, szal_text_split, ..).
+# docs/guides/limits.md has the limits in one table. The time limits are in the suites of the process and
+# net tools.
+#
+# The suite needs less than 1 GB, and less than 10 seconds.
+#
+#   cyrius build --strict --no-deps tests/szal_tool_limits.tcyr build/test_tool_limits
+#   ./build/test_tool_limits
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/trait.cyr"
+include "lib/assert.cyr"
+include "lib/io.cyr"
+include "lib/bayan.cyr"
+include "lib/chrono.cyr"
+include "lib/sakshi.cyr"
+include "lib/log.cyr"
+include "lib/thread.cyr"
+include "lib/fs.cyr"
+include "lib/process.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "lib/sigil.cyr"
+include "lib/random.cyr"
+include "lib/math.cyr"
+include "lib/net.cyr"
+include "src/vendor/majra.cyr"
+include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
+include "src/error.cyr"
+include "src/state.cyr"
+include "src/uuid.cyr"
+include "src/md5.cyr"
+include "src/step.cyr"
+include "src/condition.cyr"
+include "src/flow.cyr"
+include "src/mcp.cyr"
+include "src/mcp_pool.cyr"
+include "src/mcp_tools_encoding.cyr"
+include "src/mcp_tools_hash.cyr"
+include "src/mcp_tools_system.cyr"
+include "src/mcp_tools_json.cyr"
+include "src/mcp_tools_template.cyr"
+include "src/mcp_tools_conversion.cyr"
+include "src/mcp_tools_math.cyr"
+include "src/mcp_tools_state.cyr"
+include "src/mcp_tools_step.cyr"
+include "src/mcp_tools_flow.cyr"
+include "src/mcp_tools_engine.cyr"
+include "src/mcp_tools_file.cyr"
+include "src/mcp_tools_process.cyr"
+include "src/mcp_tools_git.cyr"
+include "src/mcp_tools_net.cyr"
+
+# --- asking a tool ---
+
+fn _handler_of(name) {
+    var all = szal_all_tools();
+    var i = 0;
+    while (i < vec_len(all)) {
+        var t = vec_get(all, i);
+        if (streq(tool_def_name(szal_tool_def_of(t)), name) == 1) { return szal_tool_handler_of(t); }
+        i = i + 1;
+    }
+    assert(0, name);
+    return 0;
+}
+
+# The arguments of the next call are put together here, in memory that goes back.
+var _args = 0;
+fn _put(c) {
+    if (_args == 0) { _args = str_builder_new_a(fl_allocator()); }
+    return str_builder_add_cstr_a(fl_allocator(), _args, c);
+}
+fn _put_int(n) { return str_builder_add_int_a(fl_allocator(), _args, n); }
+fn _put_times(c, n) {
+    var len = strlen(c);
+    if (n == 0) { return 0; }
+    # Once, and then what stands there already behind itself, up to n times.
+    var p = fl_alloc(len * n);
+    memcpy(p, c, len);
+    var have = len;
+    while (have < len * n) {
+        var more = have;
+        if (have + more > len * n) { more = len * n - have; }
+        memcpy(p + have, p, more);
+        have = have + more;
+    }
+    _put("");
+    str_builder_add_a(fl_allocator(), _args, str_new(p, len * n));
+    fl_free(p);
+    return 0;
+}
+
+# Ask the tool `name`, on a thread with a stack of 1 MiB. Its answer; how long it took is in _took_ms.
+var _took_ms = 0;
+fn _ask(name) {
+    str_builder_putc_a(fl_allocator(), _args, 0);
+    var cell[24];
+    store64(&cell, _handler_of(name));
+    store64(&cell + 8, load64(_args));
+    store64(&cell + 16, 0);
+    THREAD_STACK_SIZE = 1048576;
+    var t0 = clock_now_ms();
+    thread_join(thread_create(&_ask_run, &cell));
+    _took_ms = clock_now_ms() - t0;
+    if (load64(_args) != _args + 24) { fl_free(load64(_args)); }
+    fl_free(_args);
+    _args = 0;
+    return load64(&cell + 16);
+}
+fn _ask_run(cell) {
+    store64(cell + 16, fncall2(load64(cell), load64(cell + 8), 0));
+    return 0;
+}
+
+# The text of the answer `r`, as a C string.
+fn _text(r) {
+    var o = bayan_json_v_parse(str_from(r));
+    var item = bayan_json_v_arr_get(bayan_json_v_obj_get_by_cstr(o, "content"), 0);
+    return str_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(item, "text")));
+}
+
+# `r` is a validation error, not to be tried again, and says `want`.
+fn _refused(r, want, msg) {
+    assert_streq(_text(r), want, msg);
+    var tail = "\"isError\":true,\"_meta\":{\"error_code\":\"validation\",\"retryable\":false}}";
+    if (str_ends_with(str_from(r), str_from(tail)) == 0) { assert(0, msg); }
+    return 0;
+}
+fn _too_long(r, msg) { return _refused(r, "the answer would be longer than 16777216 bytes", msg); }
+
+# `r` is a success of `len` bytes.
+fn _full(r, len, msg) {
+    assert_eq(strlen(r), len, msg);
+    if (str_ends_with(str_from(r), str_from("\"}],\"isError\":false}")) == 0) { assert(0, msg); }
+    return 0;
+}
+
+# --- the length of an answer ---
+#
+# What stands around the text of a success is 55 bytes, so 16,777,161 bytes of plain text are the longest.
+
+# 4,095 times 4,096 bytes, and `rest` more.
+fn _replaced(rest) {
+    _put("{\"text\":\"");
+    _put_times("a", 4095);
+    _put_times("b", rest);
+    _put("\",\"search\":\"a\",\"replace\":\"");
+    _put_times("c", 4096);
+    _put("\"}");
+    return _ask("szal_text_replace");
+}
+fn t_answer_replace() {
+    _full(_replaced(4041), 16777216, "szal_text_replace: the longest answer");
+    _too_long(_replaced(4042), "and a byte more");
+    _put("{\"text\":\"");
+    _put_times("a", 1100);
+    _put("\",\"search\":\"a\",\"replace\":\"");
+    _put_times("b", 2000000);
+    _put("\"}");
+    _too_long(_ask("szal_text_replace"), "2.2 GB");
+    return 0;
+}
+
+fn _joined(sep) {
+    _put("{\"parts\":[");
+    _put_times("\"\",", 4096);
+    _put("5,\"tail\"],\"separator\":\"");
+    _put_times("s", sep);
+    _put("\"}");
+    return _ask("szal_text_join");
+}
+fn t_answer_join() {
+    # 4,096 separators between 4,097 strings, the last of 4 bytes.
+    _full(_joined(4095), 4096 * 4095 + 4 + 55, "szal_text_join: 4,096 separators of 4,095 bytes");
+    _too_long(_joined(4096), "of 4,096");
+    _too_long(_joined(2000000), "of 2,000,000");
+    _put("{\"parts\":[],\"separator\":\"abc\"}");
+    assert_streq(_text(_ask("szal_text_join")), "", "no strings");
+    _put("{\"parts\":[1,null],\"separator\":\"abc\"}");
+    assert_streq(_text(_ask("szal_text_join")), "", "none among them");
+    _put("{\"parts\":[\"\",1,\"\"],\"separator\":\"abc\"}");
+    assert_streq(_text(_ask("szal_text_join")), "abc", "two empty ones");
+    return 0;
+}
+
+fn _filled(n) {
+    _put("{\"template\":\"");
+    _put_times("{{a}}", n);
+    _put("\",\"variables\":{\"a\":\"");
+    _put_times("b", 4096);
+    _put("\"}}");
+    return _ask("szal_template_render");
+}
+fn t_answer_render() {
+    _full(_filled(4095), 4095 * 4096 + 55, "szal_template_render: 4,095 times 4,096 bytes");
+    _too_long(_filled(4096), "4,096 times");
+    # A value that is no string is printed each time.
+    _put("{\"template\":\"");
+    _put_times("{{a}}", 100000);
+    _put("\",\"variables\":{\"a\":[");
+    _put_times("1,", 1000);
+    _put("1]}}");
+    _too_long(_ask("szal_template_render"), "100,000 times an array of 2 KB");
+    return 0;
+}
+
+# A string of `n` letters out of a document: its text stands in quotes, two bytes each in the answer.
+fn _found(n) {
+    _put("{\"path\":\"0\",\"json\":\"[\\\"");
+    _put_times("a", n);
+    _put("\\\"]\"}");
+    return _ask("szal_json_path");
+}
+fn t_answer_json() {
+    _full(_found(16777157), 16777216, "szal_json_path: the longest answer");
+    _too_long(_found(16777158), "and a byte more");
+    # 1,000,000 numbers in 125 arrays, which printed one below the other are 252 MB.
+    _put("{\"path\":\"0\",\"json\":\"");
+    _put_times("[", 125);
+    _put_times("1,", 1000000);
+    _put("1");
+    _put_times("]", 125);
+    _put("\"}");
+    _too_long(_ask("szal_json_path"), "2 MB that print to 252 MB");
+    return 0;
+}
+
+fn _encoded(tool, c, n) {
+    _put("{\"input\":\"");
+    _put_times(c, n);
+    _put("\"}");
+    return _ask(tool);
+}
+fn t_answer_encode() {
+    _full(_encoded("szal_url_encode", "%", 5592387), 16777216, "szal_url_encode: the longest answer");
+    _too_long(_encoded("szal_url_encode", "%", 5592388), "and a character more");
+    _full(_encoded("szal_base64", "x", 12582870), 16777215, "szal_base64: the longest answer");
+    _too_long(_encoded("szal_base64", "x", 12582871), "and a byte more");
+    return 0;
+}
+
+fn _split(n) {
+    _put("{\"delimiter\":\",\",\"text\":\"");
+    _put_times(",", n);
+    _put("\"}");
+    return _ask("szal_text_split");
+}
+fn t_answer_split() {
+    # n commas are n + 1 empty parts, `\n  \"\",` each in the answer, but no comma after the last, and `[\n]`.
+    _full(_split(1864127), 1864128 * 9 - 1 + 4 + 55, "szal_text_split: 1,864,128 parts");
+    _too_long(_split(1864128), "and one more, 3 bytes too many");
+    return 0;
+}
+
+# An error names what it was given, and is held to the same length.
+fn t_answer_error() {
+    _put("{\"state\":\"");
+    _put_times("a", 16777093);
+    _put("\"}");
+    var r = _ask("szal_state_check");
+    assert_eq(strlen(r), 16777216, "szal_state_check: the longest error");
+    _put("{\"state\":\"");
+    _put_times("a", 16777094);
+    _put("\"}");
+    _too_long(_ask("szal_state_check"), "and a byte more");
+    return 0;
+}
+
+fn _write(n) {
+    _put("{\"path\":\"szal_limits.txt\",\"content\":\"");
+    _put_times("a", n);
+    _put("\"}");
+    return _ask("szal_file_write");
+}
+fn _read(max) {
+    _put("{\"path\":\"szal_limits.txt\",\"max_bytes\":");
+    _put_int(max);
+    _put("}");
+    return _ask("szal_file_read");
+}
+fn t_answer_file() {
+    _write(16777161);
+    _full(_read(1000000000000), 16777216, "szal_file_read: the longest answer");
+    _write(16777217);
+    _too_long(_read(1000000000000), "of a file that is longer than any answer");
+    _too_long(_read(16777162), "a byte more than an answer holds");
+    _full(_read(10), 65, "10 bytes of it");
+    # A file of 1 GB is told by its size. (It has no blocks on the disk.)
+    var fd = file_open("szal_limits.txt", O_WRONLY, 0);
+    sys_ftruncate(fd, 1000000000);
+    file_close(fd);
+    var before = _next_fd();
+    _too_long(_read(1000000000000), "of a file of 1 GB");
+    assert_eq(_next_fd(), before, "which is closed again");
+    sys_unlink("szal_limits.txt");
+    return 0;
+}
+
+# --- what is no regular file ---
+#
+# Opening a named pipe waits for its other end, for ever when there is none. No tool that takes a file does.
+
+fn _on_pipe(name, args, want) {
+    _put(args);
+    var r = _ask(name);
+    assert(str_contains(str_from(_text(r)), str_from(want)) == 1 && str_contains(str_from(r),
+        str_from("\"io_error\"")) == 1, name);
+    return _in_time("and does not wait");
+}
+fn t_no_file() {
+    sys_unlink("szal_limits.pipe");
+    assert_eq(sys_mknodat(AT_FDCWD, "szal_limits.pipe", 0x1180, 0), 0, "a named pipe");
+    _on_pipe("szal_file_read", "{\"path\":\"szal_limits.pipe\"}", "failed to read ");
+    _on_pipe("szal_file_write", "{\"path\":\"szal_limits.pipe\",\"content\":\"x\"}", "failed to write ");
+    _on_pipe("szal_file_write", "{\"path\":\"szal_limits.pipe\",\"content\":\"x\",\"append\":true}",
+      "failed to write ");
+    _on_pipe("szal_sha256", "{\"file\":\"szal_limits.pipe\"}", "failed to read ");
+    _on_pipe("szal_wc", "{\"file\":\"szal_limits.pipe\"}", "failed to read ");
+    _on_pipe("szal_file_read", "{\"path\":\"src\"}", "failed to read ");
+    _put("{\"path\":\"szal_limits.pipe\"}");
+    assert(str_contains(str_from(_text(_ask("szal_path_exists"))), str_from("\"exists\": true")), "it is there");
+
+    # A program that waits at its other end goes on waiting: it would lose what it writes.
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_open("szal_limits.pipe", O_WRONLY, 0);
+        sys_exit_group(7);
+    }
+    var status = 0;
+    sleep_ms(100);
+    _on_pipe("szal_file_read", "{\"path\":\"szal_limits.pipe\"}", "failed to read ");
+    _on_pipe("szal_sha256", "{\"file\":\"szal_limits.pipe\"}", "failed to read ");
+    sleep_ms(100);
+    assert_eq(sys_waitpid(pid, &status, WNOHANG), 0, "nobody has opened it");
+    var fd = sys_open("szal_limits.pipe", O_RDONLY | O_NONBLOCK, 0);
+    assert_eq(sys_waitpid(pid, &status, 0), pid, "until somebody does");
+    sys_close(fd);
+    sys_unlink("szal_limits.pipe");
+    return 0;
+}
+
+# The size of this process, in pages of 4 KiB.
+fn _pages() {
+    var buf[128];
+    var n = file_read_all("/proc/self/statm", &buf, 127);
+    store8(&buf + n, 0);
+    var i = 0;
+    while (load8(&buf + i) != 32) { i = i + 1; }
+    store8(&buf + i, 0);
+    return str_to_int(str_from(&buf));
+}
+
+# A directory of 3,000 files: as many are read as are asked for, the first ones of the whole list, and what
+# the names take goes back before the next directory.
+fn _listed(max) {
+    _put("{\"path\":\"szal_limits.dir\",\"max_entries\":");
+    _put_int(max);
+    _put("}");
+    return bayan_json_v_parse(str_from(_text(_ask("szal_dir_list"))));
+}
+fn t_large_directory() {
+    assert_eq(xmkdir("szal_limits.dir", 493), 0, "a directory");
+    var names = vec_new();
+    var i = 0;
+    while (i < 3000) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "szal_limits.dir/file");
+        str_builder_add_int(sb, i);
+        vec_push(names, str_cstr(str_builder_build(sb)));
+        file_write_all(vec_get(names, i), "x", 1);
+        i = i + 1;
+    }
+    var all = _listed(20000);
+    assert_eq(bayan_json_v_arr_len(all), 3000, "all 3,000");
+    assert_eq(bayan_json_v_arr_len(_listed(3000)), 3000, "3,000 of 3,000");
+    assert_eq(bayan_json_v_arr_len(_listed(0)), 0, "none");
+    _put("{\"path\":\"szal_limits.none\",\"max_entries\":0}");
+    assert(str_starts_with(str_from(_text(_ask("szal_dir_list"))), str_from("failed to list /")),
+      "one that is not there is an error all the same");
+    var few = _listed(7);
+    assert_eq(bayan_json_v_arr_len(few), 7, "7");
+    var same = 0;
+    i = 0;
+    while (i < 7) {
+        var a = bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(all, i), "name");
+        var b = bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(few, i), "name");
+        same = same + str_eq(bayan_json_v_str(a), bayan_json_v_str(b));
+        i = i + 1;
+    }
+    assert_eq(same, 7, "the first 7");
+    # The room for 10,000 names is 2.6 MB, and goes back.
+    var before = _pages();
+    i = 0;
+    while (i < 50) {
+        _put("{\"path\":\"src\",\"max_entries\":10000}");
+        _ask("szal_dir_list");
+        i = i + 1;
+    }
+    assert(_pages() - before < 10000, "50 lists do not leave 40 MB behind");
+    i = 0;
+    while (i < 3000) { sys_unlink(vec_get(names, i)); i = i + 1; }
+    assert_eq(sys_rmdir("szal_limits.dir"), 0, "and it is gone");
+    return 0;
+}
+
+# --- parentheses ---
+
+fn _formula(open, mid, close, n) {
+    _put("{\"expression\":\"");
+    _put_times(open, n);
+    _put(mid);
+    _put_times(close, n);
+    _put("\"}");
+    return _ask("szal_math_eval");
+}
+fn t_math_nesting() {
+    var too_deep = "expression is nested deeper than 256 levels";
+    assert_streq(_text(_formula("(", "1+2", ")", 256)), "3", "256 parentheses");
+    assert_streq(_text(_formula("(1+", "1", ")", 256)), "257", "with a sum in each");
+    assert_streq(_text(_formula("(2*3%7-(", "1", "))", 128)), "1", "with every operator between them");
+    _refused(_formula("(", "1", ")", 257), too_deep, "257");
+    _refused(_formula("(", "", "", 3000), too_deep, "3,000 open ones");
+    _refused(_formula("(", "", "", 1000000), too_deep, "1,000,000 open ones");
+    assert_streq(_text(_formula("(1)+", "0", "", 2000)), "2000", "2,000 that are closed again are no nesting");
+    assert_streq(_text(_formula("(", "1", "", 256)), "missing closing parenthesis", "256 open ones are still this");
+    return 0;
+}
+
+# --- steps ---
+
+# A chain of `n` steps, each waiting for the next, in the JSON of a string argument.
+fn _put_chain(n) {
+    _put("{\\\"name\\\":\\\"c\\\",\\\"mode\\\":\\\"Dag\\\",\\\"steps\\\":[");
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { _put(","); }
+        _put("{\\\"id\\\":\\\"");
+        _put_id(i);
+        if (i + 1 < n) {
+            _put("\\\",\\\"depends_on\\\":[\\\"");
+            _put_id(i + 1);
+            _put("\\\"]}");
+        } else { _put("\\\"}"); }
+        i = i + 1;
+    }
+    return _put("]}");
+}
+fn _put_id(i) {
+    var id = uuid_to_cstr(i + 1, 0 - i);
+    return _put(id);
+}
+fn t_flow_steps() {
+    _put("{\"flow_json\":\"");
+    _put_chain(10000);
+    _put("\"}");
+    assert_streq(_text(_ask("szal_flow_validate")), "valid: flow 'c' (10000 steps, mode=dag)",
+      "a chain of 10,000 steps");
+    var more = "more than 10000 steps, sub-steps included";
+    _put("{\"flow_json\":\"");
+    _put_chain(10001);
+    _put("\"}");
+    _refused(_ask("szal_flow_validate"), more, "of 10,001");
+
+    _put("{\"name\":\"f\",\"mode\":\"dag\",\"steps\":[");
+    _put_times("{},", 9999);
+    _put("{}]}");
+    var r = _ask("szal_flow_create");
+    assert(strlen(r) > 3000000, "szal_flow_create: 10,000 steps");
+    _put("{\"name\":\"f\",\"mode\":\"dag\",\"steps\":[");
+    _put_times("{},", 1000000);
+    _put("{}]}");
+    _refused(_ask("szal_flow_create"), more, "1,000,001 steps");
+
+    # One step with 9,999 below it, and with 10,000; two levels below one another.
+    _put("{\"name\":\"f\",\"mode\":\"dag\",\"steps\":[{\"sub_steps\":[");
+    _put_times("{},", 9998);
+    _put("{}]}]}");
+    assert(strlen(_ask("szal_flow_create")) > 3000000, "9,999 sub-steps of one step");
+    _put("{\"name\":\"f\",\"mode\":\"dag\",\"steps\":[{\"sub_steps\":[");
+    _put_times("{},", 9999);
+    _put("{}]}]}");
+    _refused(_ask("szal_flow_create"), more, "10,000 of one step");
+    _put("{\"flow_json\":\"{\\\"steps\\\":[");
+    _put_times("{\\\"sub_steps\\\":[{},{}]},", 3333);
+    _put("{}]}\"}");
+    assert_streq(_text(_ask("szal_flow_validate")), "valid: flow '' (3334 steps, mode=sequential)",
+      "3,334 with 6,666 below");
+    _put("{\"flow_json\":\"{\\\"steps\\\":[");
+    _put_times("{\\\"sub_steps\\\":[{},{\\\"sub_steps\\\":[{}]}]},", 2501);
+    _put("{}]}\"}");
+    _refused(_ask("szal_flow_from_json"), more, "2,502 with 7,503 on two levels below");
+
+    _put("{\"step_json\":\"{\\\"name\\\":\\\"s\\\",\\\"sub_steps\\\":[");
+    _put_times("{},", 10000);
+    _put("{}]}\"}");
+    _refused(_ask("szal_step_validate"), more, "szal_step_validate: 10,001 sub-steps");
+    _put("{\"step_json\":\"{\\\"name\\\":\\\"s\\\",\\\"sub_steps\\\":[");
+    _put_times("{},", 9999);
+    _put("{}]}\"}");
+    var ok = _text(_ask("szal_step_validate"));
+    assert(str_starts_with(str_from(ok), str_from("valid: step 's' (id=")), "10,000");
+    _put("{\"flow_json\":\"{}\",\"step_json\":\"{\\\"sub_steps\\\":[");
+    _put_times("{},", 10000);
+    _put("{}]}\"}");
+    _refused(_ask("szal_flow_add_step"), more, "szal_flow_add_step: in the step");
+    # Together they count as well: no tool would read the flow it answered with.
+    _put("{\"step_json\":\"{\\\"sub_steps\\\":[{},{}]}\",\"flow_json\":\"{\\\"steps\\\":[{\\\"sub_steps\\\":[{}]},");
+    _put_times("{},", 9994);
+    _put("{}]}\"}");
+    assert(strlen(_ask("szal_flow_add_step")) > 3000000, "3 steps to 9,997 are 10,000");
+    _put("{\"step_json\":\"{\\\"sub_steps\\\":[{},{}]}\",\"flow_json\":\"{\\\"steps\\\":[{\\\"sub_steps\\\":[{}]},");
+    _put_times("{},", 9995);
+    _put("{}]}\"}");
+    _refused(_ask("szal_flow_add_step"), more, "to 9,998 they are too many");
+    _put("{\"step_json\":\"{\\\"sub_steps\\\":[{},{}]}\",\"flow_json\":\"{\\\"steps\\\":[");
+    _put_times("{},", 9996);
+    _put("{\\\"sub_steps\\\":[{}]}]}\"}");
+    _refused(_ask("szal_flow_add_step"), more, "also when the last one has the sub-step");
+    return 0;
+}
+
+# --- the memory of a call ---
+
+# An empty array costs its document three bytes and a call 84 or so.
+fn t_call_memory() {
+    _put("{\"json\":\"[");
+    _put_times("[],", 7000000);
+    _put("[]]\"}");
+    _refused(_ask("szal_json_validate"), "the call would need more than 536870912 bytes of memory",
+      "7,000,001 empty arrays");
+    _put("{\"json\":\"[");
+    _put_times("[],", 100000);
+    _put("[]]\"}");
+    assert(str_contains(str_from(_text(_ask("szal_json_validate"))), str_from("\"valid\": true")), "100,001 are fine");
+    return 0;
+}
+
+# What stays behind a call is its answer. The dearest calls of 2.4.0 kept this much: szal_wc of a file 1 MB,
+# szal_git_status 267 KB, szal_exec 134 KB.
+fn _kept(name, args) {
+    var h = _handler_of(name);
+    fncall2(h, args, 0);
+    var before = alloc_used();
+    var live = fl_live_count();
+    var fd = _next_fd();
+    var r = fncall2(h, args, 0);
+    var more = alloc_used() - before - strlen(r);
+    # Where the call worked comes from the freelist, and is back there; and no descriptor stays open.
+    if (fl_live_count() != live || _next_fd() != fd) {
+        assert(0, name);
+        return 0;
+    }
+    # Its NUL and the rounding to 8 bytes; a time as text has 32 bytes of its own in the stdlib.
+    if (more > 48) {
+        assert_eq(more, 0, name);
+        return 0;
+    }
+    return 1;
+}
+fn _next_fd() {
+    var fd = sys_open("/dev/null", O_RDONLY, 0);
+    sys_close(fd);
+    return fd;
+}
+fn t_kept() {
+    # The freelist counts its blocks in this mode only.
+    fl_poison_enable();
+    var n = 0;
+    n = n + _kept("szal_step_create", "{\"name\":\"s\",\"depends_on\":[\"550e8400-e29b-41d4-a716-446655440000\"]}");
+    n = n + _kept("szal_step_validate", "{\"step_json\":\"{\\\"name\\\":\\\"s\\\"}\"}");
+    n = n + _kept("szal_step_inspect", "{\"step_json\":\"{\\\"name\\\":\\\"s\\\"}\"}");
+    n = n + _kept("szal_flow_create", "{\"name\":\"f\",\"mode\":\"dag\",\"steps\":[{},{}]}");
+    n = n + _kept("szal_flow_validate", "{\"flow_json\":\"{\\\"mode\\\":\\\"Dag\\\",\\\"steps\\\":[{},{}]}\"}");
+    n = n + _kept("szal_flow_from_json", "{\"flow_json\":\"{\\\"steps\\\":[{},{}]}\"}");
+    n = n + _kept("szal_flow_list_modes", "{}");
+    n = n + _kept("szal_flow_add_step", "{\"flow_json\":\"{}\",\"step_json\":\"{}\"}");
+    n = n + _kept("szal_state_check", "{\"state\":\"running\"}");
+    n = n + _kept("szal_state_transition", "{\"from\":\"running\",\"to\":\"failed\"}");
+    n = n + _kept("szal_state_lifecycle", "{}");
+    n = n + _kept("szal_engine_create", "{}");
+    n = n + _kept("szal_result_inspect", "{\"result_json\":\"{}\"}");
+    n = n + _kept("szal_step_status_list", "{}");
+    n = n + _kept("szal_error_list", "{}");
+    n = n + _kept("szal_server_info", "{}");
+    n = n + _kept("szal_system_info", "{}");
+    n = n + _kept("szal_cwd", "{}");
+    n = n + _kept("szal_env_get", "{\"name\":\"PATH\"}");
+    n = n + _kept("szal_timestamp", "{}");
+    n = n + _kept("szal_uuid", "{\"count\":100}");
+    n = n + _kept("szal_base64", "{\"input\":\"aGVsbG8=\",\"operation\":\"decode\"}");
+    n = n + _kept("szal_json_path", "{\"json\":\"[1,[2]]\",\"path\":\"1.0\"}");
+    n = n + _kept("szal_json_diff", "{\"a\":\"[1]\",\"b\":\"[1]\"}");
+    n = n + _kept("szal_json_validate", "{\"json\":\"[1,[2]]\"}");
+    n = n + _kept("szal_file_read", "{\"path\":\"VERSION\"}");
+    n = n + _kept("szal_file_write", "{\"path\":\"szal_limits.txt\",\"content\":\"x\"}");
+    n = n + _kept("szal_dir_list", "{\"path\":\"src\"}");
+    n = n + _kept("szal_file_stat", "{\"path\":\"VERSION\"}");
+    n = n + _kept("szal_path_exists", "{\"path\":\"VERSION\"}");
+    n = n + _kept("szal_exec", "{\"command\":\"echo\",\"args\":[\"x\"]}");
+    n = n + _kept("szal_pid", "{}");
+    n = n + _kept("szal_which", "{\"command\":\"sh\"}");
+    n = n + _kept("szal_sha256", "{\"file\":\"VERSION\"}");
+    n = n + _kept("szal_md5", "{\"input\":\"x\"}");
+    n = n + _kept("szal_random_token", "{}");
+    n = n + _kept("szal_template_render", "{\"template\":\"{{a}}\",\"variables\":{\"a\":[1]}}");
+    n = n + _kept("szal_wc", "{\"file\":\"VERSION\"}");
+    n = n + _kept("szal_text_replace", "{\"text\":\"a\",\"search\":\"a\",\"replace\":\"b\"}");
+    n = n + _kept("szal_text_split", "{\"text\":\"a,b\",\"delimiter\":\",\"}");
+    n = n + _kept("szal_text_join", "{\"parts\":[\"a\",\"b\"]}");
+    n = n + _kept("szal_http", "{\"url\":\"http://127.0.0.1/\"}");
+    n = n + _kept("szal_dns_lookup", "{\"hostname\":\"localhost\"}");
+    n = n + _kept("szal_port_check", "{\"port\":1}");
+    n = n + _kept("szal_url_encode", "{\"input\":\"a b\"}");
+    n = n + _kept("szal_math_eval", "{\"expression\":\"(1+2)*3\"}");
+    n = n + _kept("szal_base_convert", "{\"value\":\"255\",\"from_base\":10,\"to_base\":2}");
+    n = n + _kept("szal_byte_format", "{\"bytes\":5000}");
+    n = n + _kept("szal_duration_format", "{\"seconds\":5000}");
+    n = n + _kept("szal_git_status", "{\"path\":\"/\"}");
+    n = n + _kept("szal_git_log", "{\"path\":\"/\"}");
+    n = n + _kept("szal_git_diff", "{\"path\":\"/\"}");
+    n = n + _kept("szal_git_branch", "{\"path\":\"/\"}");
+    n = n + _kept("szal_git_blame", "{\"path\":\"/\",\"file\":\"x\"}");
+    sys_unlink("szal_limits.txt");
+    assert_eq(n, 54, "each of the 54 tools keeps its answer alone");
+    fl_poison_disable();
+    return 0;
+}
+
+# --- time ---
+#
+# Each of these took 10 to 70 seconds on 2.4.0. The allowance is for a slow machine; here they take less
+# than half a second.
+
+fn _in_time(msg) { return assert(_took_ms < 4000, msg); }
+
+# An object of `n` members, in the order of their numbers or the other way round, the last one `last`.
+fn _put_object(n, back, last) {
+    _put("{");
+    var i = 0;
+    while (i < n) {
+        var k = i;
+        if (back == 1) { k = n - 1 - i; }
+        if (i > 0) { _put(","); }
+        _put("\\\"key");
+        _put_int(k);
+        _put("\\\":");
+        if (k == n - 1) { _put_int(last); } else { _put_int(k); }
+        i = i + 1;
+    }
+    return _put("}");
+}
+fn _compared(n, last) {
+    _put("{\"a\":\"");
+    _put_object(n, 0, 7);
+    _put("\",\"b\":\"");
+    _put_object(n, 1, last);
+    _put("\"}");
+    return str_contains(str_from(_text(_ask("szal_json_diff"))), str_from("\"equal\": true"));
+}
+fn t_time_diff() {
+    assert_eq(_compared(80000, 7), 1, "80,000 members in the other order are equal");
+    _in_time("in time");
+    assert_eq(_compared(80000, 8), 0, "one of them different");
+    # Both ways of comparing, at 16 and 17 members and around them.
+    var n = 1;
+    var bad = 0;
+    while (n < 40) {
+        if (_compared(n, 7) != 1 || _compared(n, 8) != 0) { bad = bad + 1; }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "1 to 39 members");
+    return 0;
+}
+
+fn t_time_search() {
+    _put("{\"text\":\"");
+    _put_times("a", 1000000);
+    _put("\",\"replace\":\"x\",\"search\":\"");
+    _put_times("a", 500000);
+    _put("b\"}");
+    assert_eq(strlen(_ask("szal_text_replace")), 1000055, "500,000 letters and one more are not among 1,000,000");
+    _in_time("szal_text_replace in time");
+    _put("{\"text\":\"");
+    _put_times("a", 1000000);
+    _put("b\",\"delimiter\":\"");
+    _put_times("a", 500000);
+    _put("b\"}");
+    var parts = bayan_json_v_parse(str_from(_text(_ask("szal_text_split"))));
+    _in_time("szal_text_split in time");
+    assert_eq(bayan_json_v_arr_len(parts), 2, "here they are, at the end");
+    assert_eq(str_len(bayan_json_v_str(bayan_json_v_arr_get(parts, 0))), 500000, "after 500,000 others");
+    return 0;
+}
+
+fn t_time_render() {
+    _put("{\"variables\":{},\"template\":\"");
+    _put_times("{", 1000000);
+    _put("\"}");
+    assert_eq(strlen(_ask("szal_template_render")), 1000055, "1,000,000 braces that never close");
+    _in_time("in time");
+    # 50,000 placeholders over an object of 50,000 members, each named once, from the last to the first.
+    _put("{\"template\":\"");
+    var i = 0;
+    while (i < 50000) {
+        _put("{{o.k");
+        _put_int(49999 - i);
+        _put("}}");
+        i = i + 1;
+    }
+    _put("\",\"variables\":{\"o\":{");
+    i = 0;
+    while (i < 50000) {
+        if (i > 0) { _put(","); }
+        _put("\"k");
+        _put_int(i);
+        _put("\":");
+        _put_int(i % 10);
+        i = i + 1;
+    }
+    _put("}}}");
+    var r = _text(_ask("szal_template_render"));
+    _in_time("in time");
+    assert_eq(strlen(r), 50000, "50,000 digits");
+    var bad = 0;
+    i = 0;
+    while (i < 50000) {
+        if (load8(r + i) != 48 + (49999 - i) % 10) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "each the right one");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    # Before the first thread, so that alloc_used() counts this one's calls alone.
+    test_group("what stays behind a call");
+    t_kept();
+    test_group("the length of an answer");
+    t_answer_replace();
+    t_answer_join();
+    t_answer_render();
+    t_answer_json();
+    t_answer_encode();
+    t_answer_split();
+    t_answer_error();
+    t_answer_file();
+    test_group("files");
+    t_no_file();
+    t_large_directory();
+    test_group("parentheses");
+    t_math_nesting();
+    test_group("steps");
+    t_flow_steps();
+    test_group("the memory of a call");
+    t_call_memory();
+    test_group("time");
+    t_time_diff();
+    t_time_search();
+    t_time_render();
+    var rc = assert_summary();
+    return rc;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

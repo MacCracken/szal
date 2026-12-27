@@ -4,8 +4,8 @@
 # szal_template_render reuses szal's own condition.cond_render_template (the ported {{var}} renderer).
 # Handlers follow the bote ABI + the porting pattern in docs/development/state.md.
 #
-# PARITY NOTE (wc file cap): like szal_sha256, szal_wc reads a `file` arg through a fixed
-# WC_FILE_CAP (1 MiB) buffer (Rust reads it uncapped). Text-field counting is exact. Recorded §16.
+# PARITY NOTE (wc file cap): like szal_sha256, szal_wc reads the first WC_FILE_CAP bytes (1 MiB) of a
+# `file` (Rust reads it uncapped). Text-field counting is exact. Recorded §16.
 #
 # Usage: include AFTER src/condition.cyr + src/mcp.cyr (+ lib/bayan, lib/str, lib/vec, lib/io).
 
@@ -13,80 +13,64 @@ enum TemplateTools {
     WC_FILE_CAP = 1048576;
 }
 
-fn _tpl_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
-# First index >= `start` of `needle` within `s`, or -1. Empty needle -> `start`.
-fn _indexof_sub(s, start, needle) {
-    var sl = str_len(s);
-    var nl = str_len(needle);
-    if (nl == 0) { return start; }
-    var sd = str_data(s);
-    var nd = str_data(needle);
-    var i = start;
-    while (i + nl <= sl) {
-        var j = 0;
-        var matched = 1;
-        while (j < nl) {
-            if (load8(sd + i + j) != load8(nd + j)) { matched = 0; j = nl; } else { j = j + 1; }
-        }
-        if (matched == 1) { return i; }
-        i = i + 1;
-    }
-    return (0 - 1);
-}
-
 # Replace occurrences of `search` with `replace` in `text` (all, or just the first if all==0).
-# Mirrors str::replace / replacen (template_tools.rs 166-170). Empty search is a no-op.
-fn _str_replace(text, search, replace, all) {
-    var sl = str_len(search);
-    if (sl == 0) { return text; }
-    var tl = str_len(text);
-    var sb = str_builder_new();
-    var pos = 0;
-    var done = 0;
-    while (done == 0) {
-        var idx = _indexof_sub(text, pos, search);
-        if (idx < 0) {
-            str_builder_add(sb, str_substr(text, pos, tl));
-            done = 1;
-        } else {
-            str_builder_add(sb, str_substr(text, pos, idx));
-            str_builder_add(sb, replace);
-            pos = idx + sl;
-            if (all == 0) {
-                str_builder_add(sb, str_substr(text, pos, tl));
-                done = 1;
-            }
-        }
+# Mirrors str::replace / replacen (template_tools.rs 166-170). Empty search is a no-op. A Str through `al`,
+# or 0 when it is refused or would be too long: they are counted before the text is written.
+fn _tpl_replace(al, text, search, replace, all) {
+    var d = str_data(text);
+    var n = str_len(text);
+    var s = str_data(search);
+    var sn = str_len(search);
+    var rn = str_len(replace);
+    if (sn == 0) { return text; }
+    var t = _find_table_a(al, s, sn);
+    if (t == 0) { return 0; }
+    var hits = 0;
+    var at = _find(d, 0, n, s, sn, t);
+    while (at >= 0) {
+        hits = hits + 1;
+        if (all == 0) { at = 0 - 1; } else { at = _find(d, at + sn, n, s, sn, t); }
     }
-    return str_builder_build(sb);
+    if (hits == 0) { return text; }
+    var len = n + hits * (rn - sn);
+    if (len > SZAL_MAX_ANSWER) { return _call_refuse(al, SZAL_CALL_ANSWER); }
+    var p = alloc_via(al, len + 1);
+    if (p == 0) { return 0; }
+    var o = 0;
+    var from = 0;
+    while (hits > 0) {
+        at = _find(d, from, n, s, sn, t);
+        memcpy(p + o, d + from, at - from);
+        o = o + at - from;
+        memcpy(p + o, str_data(replace), rn);
+        o = o + rn;
+        from = at + sn;
+        hits = hits - 1;
+    }
+    memcpy(p + o, d + from, n - from);
+    return str_new_a(al, p, len);
 }
 
-# Split `text` on the string `delim` into a vec of Str parts (str::split semantics).
-fn _split_by_str(text, delim) {
-    var parts = vec_new();
-    var dl = str_len(delim);
-    var tl = str_len(text);
-    if (dl == 0) {
-        vec_push(parts, text);
-        return parts;
-    }
-    var pos = 0;
-    var done = 0;
-    while (done == 0) {
-        var idx = _indexof_sub(text, pos, delim);
-        if (idx < 0) {
-            vec_push(parts, str_substr(text, pos, tl));
-            done = 1;
-        } else {
-            vec_push(parts, str_substr(text, pos, idx));
-            pos = idx + dl;
+# Split `text` on the string `delim` into a JSON array of its parts (str::split semantics), or 0 when
+# refused.
+fn _tpl_split(al, text, delim) {
+    var arr = _sj_arr(al);
+    var d = str_data(text);
+    var n = str_len(text);
+    var dn = str_len(delim);
+    var from = 0;
+    if (dn > 0) {
+        var t = _find_table_a(al, str_data(delim), dn);
+        if (t == 0) { return 0; }
+        var at = _find(d, 0, n, str_data(delim), dn, t);
+        while (at >= 0) {
+            if (_sj_push(al, arr, _sj_str(al, str_new_a(al, d + from, at - from))) != 0) { return 0; }
+            from = at + dn;
+            at = _find(d, from, n, str_data(delim), dn, t);
         }
     }
-    return parts;
+    _sj_push(al, arr, _sj_str(al, str_new_a(al, d + from, n - from)));
+    return arr;
 }
 
 # --- word-count helpers (operate on a raw byte range) ---
@@ -131,159 +115,106 @@ fn _wc_chars(d, n) {
 
 # szal_template_render: {{var}} substitution via the condition renderer. Mirrors TemplateRender::call
 # (template_tools.rs 24-52).
-fn _template_render_handler(args, claims) {
-    var o = _tpl_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var tv = bayan_json_v_obj_get_by_cstr(o, "template");
-    if (bayan_json_v_is_str(tv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: template"));
-        return str_data(e);
-    }
-    var vv = bayan_json_v_obj_get_by_cstr(o, "variables");
-    if (bayan_json_v_is_obj(vv) == 0) {
-        var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: variables"));
-        return str_data(e2);
-    }
-    var rendered = cond_render_template(bayan_json_v_str(tv), vv);
-    var r = szal_result_ok(rendered);
-    return str_data(r);
+fn _template_render_handler(args, claims) { return _ans_call(args, &_template_render_run); }
+fn _template_render_run(al, o) {
+    var tv = _sj_get(o, "template");
+    if (bayan_json_v_is_str(tv) == 0) { return _ans_missing(al, "template"); }
+    var vv = _sj_get(o, "variables");
+    if (bayan_json_v_is_obj(vv) == 0) { return _ans_missing(al, "variables"); }
+    return _ans_ok(al, _cond_render_a(al, bayan_json_v_str(tv), vv, SZAL_MAX_ANSWER));
 }
 
 # szal_wc: count lines/words/chars/bytes of `text` or a `file`. Mirrors WordCount::call (template_tools.rs 71-111).
-fn _wc_handler(args, claims) {
-    var o = _tpl_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var dptr = 0;
-    var dlen = 0;
-
-    var tv = bayan_json_v_obj_get_by_cstr(o, "text");
+fn _wc_handler(args, claims) { return _ans_call(args, &_wc_run); }
+fn _wc_run(al, o) {
+    var got[16];
+    var tv = _sj_get(o, "text");
     if (bayan_json_v_is_str(tv) == 1) {
-        var input = bayan_json_v_str(tv);
-        dptr = str_data(input);
-        dlen = str_len(input);
+        store64(&got, str_data(bayan_json_v_str(tv)));
+        store64(&got + 8, str_len(bayan_json_v_str(tv)));
     } else {
-        var fv = bayan_json_v_obj_get_by_cstr(o, "file");
-        if (bayan_json_v_is_str(fv) == 1) {
-            var path = bayan_json_v_str(fv);
-            var vr_t, vr_v = szal_validate_path(path);
-            if (is_err_result(vr_t) == 1) {
-                var e = szal_result_error_typed(SZAL_MCP_PERMISSION_DENIED, err_code_of(vr_t, vr_v));
-                return str_data(e);
-            }
-            var vpath = result_unwrap(vr_t, vr_v);
-            var pc = str_cstr(vpath);
-            var buf = alloc(WC_FILE_CAP);
-            var n = file_read_all(pc, buf, WC_FILE_CAP);
-            if (n < 0) {
-                var eb = str_builder_new();
-                str_builder_add_cstr(eb, "failed to read ");
-                str_builder_add(eb, vpath);
-                var er = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(eb));
-                return str_data(er);
-            }
-            dptr = buf;
-            dlen = n;
-        } else {
-            var ev = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("provide either 'text' or 'file'"));
-            return str_data(ev);
+        var fv = _sj_get(o, "file");
+        if (bayan_json_v_is_str(fv) == 0) {
+            return _ans_err(al, SZAL_MCP_VALIDATION, "provide either 'text' or 'file'");
         }
+        var why = _mcp_read_file(al, bayan_json_v_str(fv), WC_FILE_CAP, &got);
+        if (load64(&got) == 0) { return why; }
     }
-
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("lines"), bayan_json_v_int_new(_wc_lines(dptr, dlen)));
-    bayan_json_v_obj_set(out, str_from("words"), bayan_json_v_int_new(_wc_words(dptr, dlen)));
-    bayan_json_v_obj_set(out, str_from("chars"), bayan_json_v_int_new(_wc_chars(dptr, dlen)));
-    bayan_json_v_obj_set(out, str_from("bytes"), bayan_json_v_int_new(dlen));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var d = load64(&got);
+    var n = load64(&got + 8);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "lines", _sj_int(al, _wc_lines(d, n)));
+    _sj_set(al, out, "words", _sj_int(al, _wc_words(d, n)));
+    _sj_set(al, out, "chars", _sj_int(al, _wc_chars(d, n)));
+    _sj_set(al, out, "bytes", _sj_int(al, n));
+    return _ans_json(al, out);
 }
 
 # szal_text_replace: replace `search` with `replace` (all by default).
 # Mirrors TextReplace::call (template_tools.rs 132-173).
-fn _text_replace_handler(args, claims) {
-    var o = _tpl_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var tv = bayan_json_v_obj_get_by_cstr(o, "text");
-    if (bayan_json_v_is_str(tv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: text"));
-        return str_data(e);
-    }
-    var sv = bayan_json_v_obj_get_by_cstr(o, "search");
-    if (bayan_json_v_is_str(sv) == 0) {
-        var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: search"));
-        return str_data(e2);
-    }
-    var rv = bayan_json_v_obj_get_by_cstr(o, "replace");
-    if (bayan_json_v_is_str(rv) == 0) {
-        var e3 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: replace"));
-        return str_data(e3);
-    }
+fn _text_replace_handler(args, claims) { return _ans_call(args, &_text_replace_run); }
+fn _text_replace_run(al, o) {
+    var tv = _sj_get(o, "text");
+    if (bayan_json_v_is_str(tv) == 0) { return _ans_missing(al, "text"); }
+    var sv = _sj_get(o, "search");
+    if (bayan_json_v_is_str(sv) == 0) { return _ans_missing(al, "search"); }
+    var rv = _sj_get(o, "replace");
+    if (bayan_json_v_is_str(rv) == 0) { return _ans_missing(al, "replace"); }
     var all = 1;
-    var av = bayan_json_v_obj_get_by_cstr(o, "all");
+    var av = _sj_get(o, "all");
     if (bayan_json_v_is_bool(av) == 1) { all = bayan_json_v_bool(av); }
-
-    var result = _str_replace(bayan_json_v_str(tv), bayan_json_v_str(sv), bayan_json_v_str(rv), all);
-    var rr = szal_result_ok(result);
-    return str_data(rr);
+    return _ans_ok(al, _tpl_replace(al, bayan_json_v_str(tv), bayan_json_v_str(sv), bayan_json_v_str(rv), all));
 }
 
 # szal_text_split: split `text` by `delimiter` (default newline) into a JSON array. Mirrors TextSplit::call
 # (template_tools.rs 193-215).
-fn _text_split_handler(args, claims) {
-    var o = _tpl_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var tv = bayan_json_v_obj_get_by_cstr(o, "text");
-    if (bayan_json_v_is_str(tv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: text"));
-        return str_data(e);
-    }
-    var delim = str_from("\n");
-    var dv = bayan_json_v_obj_get_by_cstr(o, "delimiter");
+fn _text_split_handler(args, claims) { return _ans_call(args, &_text_split_run); }
+fn _text_split_run(al, o) {
+    var tv = _sj_get(o, "text");
+    if (bayan_json_v_is_str(tv) == 0) { return _ans_missing(al, "text"); }
+    var delim = str_from_a(al, "\n");
+    var dv = _sj_get(o, "delimiter");
     if (bayan_json_v_is_str(dv) == 1) { delim = bayan_json_v_str(dv); }
-
-    var parts = _split_by_str(bayan_json_v_str(tv), delim);
-    var arr = bayan_json_v_arr_new();
-    var n = vec_len(parts);
-    var i = 0;
-    while (i < n) {
-        bayan_json_v_arr_push(arr, bayan_json_v_str_new(vec_get(parts, i)));
-        i = i + 1;
-    }
-    var pretty = bayan_json_v_build_pretty(arr, 2);
-    var r = szal_result_ok(pretty);
-    return str_data(r);
+    return _ans_json(al, _tpl_split(al, bayan_json_v_str(tv), delim));
 }
 
 # szal_text_join: join string elements of `parts` with `separator` (default newline). Mirrors TextJoin::call
-# (template_tools.rs 234-253).
-fn _text_join_handler(args, claims) {
-    var o = _tpl_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var pv = bayan_json_v_obj_get_by_cstr(o, "parts");
-    if (bayan_json_v_is_arr(pv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: parts"));
-        return str_data(e);
-    }
-    var sep = str_from("\n");
-    var sv = bayan_json_v_obj_get_by_cstr(o, "separator");
+# (template_tools.rs 234-253). An element that is no string is passed over.
+fn _text_join_handler(args, claims) { return _ans_call(args, &_text_join_run); }
+fn _text_join_run(al, o) {
+    var pv = _sj_get(o, "parts");
+    if (bayan_json_v_is_arr(pv) == 0) { return _ans_missing(al, "parts"); }
+    var sep = str_from_a(al, "\n");
+    var sv = _sj_get(o, "separator");
     if (bayan_json_v_is_str(sv) == 1) { sep = bayan_json_v_str(sv); }
+    var sn = str_len(sep);
 
-    var sb = str_builder_new();
-    var first = 1;
+    # Its length first: `len` counts a separator before the first string as well.
     var n = bayan_json_v_arr_len(pv);
+    var len = 0;
     var i = 0;
+    while (i < n) {
+        var e = bayan_json_v_arr_get(pv, i);
+        if (bayan_json_v_is_str(e) == 1) { len = len + sn + str_len(bayan_json_v_str(e)); }
+        i = i + 1;
+    }
+    if (len - sn > SZAL_MAX_ANSWER) { return _call_refuse(al, SZAL_CALL_ANSWER); }
+    var p = alloc_via(al, len + 1);
+    if (p == 0) { return 0; }
+    var at = 0;
+    i = 0;
     while (i < n) {
         var e2 = bayan_json_v_arr_get(pv, i);
         if (bayan_json_v_is_str(e2) == 1) {
-            if (first == 0) { str_builder_add(sb, sep); }
-            str_builder_add(sb, bayan_json_v_str(e2));
-            first = 0;
+            var s = bayan_json_v_str(e2);
+            memcpy(p + at, str_data(sep), sn);
+            memcpy(p + at + sn, str_data(s), str_len(s));
+            at = at + sn + str_len(s);
         }
         i = i + 1;
     }
-    var joined = str_builder_build(sb);
-    var r = szal_result_ok(joined);
-    return str_data(r);
+    if (at == 0) { return _ans_ok(al, str_from_a(al, "")); }
+    return _ans_ok(al, str_new_a(al, p + sn, len - sn));
 }
 
 # --- schema property builders ---

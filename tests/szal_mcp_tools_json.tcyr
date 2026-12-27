@@ -100,6 +100,80 @@ fn t_diff_key_order() {
     return 0;
 }
 
+# Whether `a` and `b` are equal, 1 or 0, and 100 when the answer is another the other way round.
+fn _equal(a, b) {
+    var ab = _equal_said(a, b);
+    if (_equal_said(b, a) != ab) { return 100; }
+    return ab;
+}
+fn _equal_said(a, b) {
+    var o = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(o, str_from("a"), bayan_json_v_str_new(str_from(a)));
+    bayan_json_v_obj_set(o, str_from("b"), bayan_json_v_str_new(str_from(b)));
+    var args = str_cstr(bayan_json_v_build(o));
+    var text = _result_text(_call(&_json_diff_handler, args));
+    return bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(bayan_json_v_parse(text), "equal"));
+}
+
+# An object of `n` members, all with the value 1. Their keys are k10, k11, .. but for the member `other`, which
+# has `key`; -1 is none.
+fn _object(n, other, key) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{");
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { str_builder_add_cstr(sb, ","); }
+        str_builder_add_cstr(sb, "\"");
+        if (i == other) { str_builder_add_cstr(sb, key); } else {
+            str_builder_add_cstr(sb, "k");
+            str_builder_add_int(sb, 10 + i);
+        }
+        str_builder_add_cstr(sb, "\":1");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "}");
+    return str_cstr(str_builder_build(sb));
+}
+
+# Objects are equal when they have the same keys, whatever their values say: few members, which are looked up,
+# and more than 16, which are sorted.
+fn t_diff_keys() {
+    assert_eq(_equal("{\"x\":1}", "{\"y\":1}"), 0, "another key");
+    assert_eq(_equal("{\"x\":1}", "{\"x\":1,\"y\":2}"), 0, "a member more");
+    assert_eq(_equal("{}", "{\"x\":1}"), 0, "none, and one");
+    assert_eq(_equal("{}", "{}"), 1, "none, and none");
+    assert_eq(_equal("{\"x\":{\"y\":1}}", "{\"x\":{\"z\":1}}"), 0, "another key further in");
+    var n = 1;
+    var same = 0;
+    var first = 0;
+    var last = 0;
+    var longer = 0;
+    var more = 0;
+    while (n < 41) {
+        var all = _object(n, 0 - 1, 0);
+        same = same + _equal(all, _object(n, 0 - 1, 0));
+        # Before all the others in the order of the keys, behind them, and one that goes on.
+        first = first + _equal(all, _object(n, 0, "a"));
+        last = last + _equal(all, _object(n, n - 1, "z"));
+        longer = longer + _equal(all, _object(n, 0, "k100"));
+        more = more + _equal(all, _object(n + 1, 0 - 1, 0));
+        n = n + 1;
+    }
+    assert_eq(same, 40, "1 to 40 members: the same keys");
+    assert_eq(first, 0, "another first key");
+    assert_eq(last, 0, "another last key");
+    assert_eq(longer, 0, "a key that goes on");
+    assert_eq(more, 0, "a member more");
+    # Sorting them takes memory; without any the objects are not called equal, and the call is refused.
+    var al = _call_open();
+    var big = bayan_json_v_parse(str_from(_object(1000, 0 - 1, 0)));
+    assert_eq(_json_eq(al, big, big), 1, "1,000 members");
+    _call_refuse(al, SZAL_CALL_NO_MEMORY);
+    assert_eq(_json_eq(al, big, big), 0, "no memory for them");
+    _call_close(al);
+    return 0;
+}
+
 # int vs float are unequal (serde Number distinction).
 fn t_diff_int_float() {
     var r = _call(&_json_diff_handler, "{\"a\": \"1\", \"b\": \"1.0\"}");
@@ -165,6 +239,7 @@ fn main() {
     t_diff_equal();
     t_diff_not_equal();
     t_diff_key_order();
+    t_diff_keys();
     t_diff_int_float();
     t_diff_u64();
 

@@ -6,6 +6,9 @@
 #
 # Handler follows the bote ABI + the porting pattern in docs/development/state.md.
 #
+# Each `(` is a level of recursion, so at most SZAL_MAX_NESTING of them may be open at once: through 2.4.0
+# about 2,840 overflowed a stack of 1 MiB, and with it the host. Rust recurses likewise, without a limit.
+#
 # A whole result below 2^63 is written as an i64, any other with bayan_f64_to_display, the digits
 # Rust's `{}` prints. Through 2.3.3 it was ten decimals with the zeros at the end cut off, which wrote
 # 1e20 as `1.0000000000e+2` and 1/100000000000 as `0` (parity-notes §18).
@@ -28,24 +31,26 @@ enum MathTokens {
     MEV_TOK_RPAREN = 7;
 }
 
-fn _math_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
-# Token = { type@0, fval@8 } (fval is the f64 bit pattern for MEV_TOK_NUM).
-fn _mev_tok_new(ty, fval) {
-    var t = alloc(16);
+# Token = { type@0, fval@8 } (fval is the f64 bit pattern for MEV_TOK_NUM). Appended to ec's tokens; after
+# a refused allocation nothing is any more, and the loops over the text or the tokens end.
+fn _mev_tok_add(ec, ty, fval) {
+    var al = load64(ec + 40);
+    var t = alloc_via(al, 16);
+    if (t == 0) { return 0; }
     store64(t, ty);
     store64(t + 8, fval);
-    return t;
+    return vec_push_a(al, load64(ec), t);
 }
 fn _mev_tok_type(t) { return load64(t); }
 fn _mev_tok_fval(t) { return load64(t + 8); }
 
-# Eval context = { tokens@0, pos@8, err@16 (Str|0), result@24 (f64) }.
+# Eval context = { tokens@0, pos@8, err@16 (C string or 0), result@24 (f64), depth@32, al@40, code@48 }.
+# `code` is the error's McpErrorCode: internal, as in Rust, and validation for a formula nested too deep.
+enum MathEvalL {
+    MEV_EC_SIZE = 56;
+}
 fn _ec_err(ec) { return load64(ec + 16); }
-fn _ec_seterr(ec, s) { store64(ec + 16, s); return 0; }
+fn _ec_seterr(ec, c) { store64(ec + 16, c); return 0; }
 
 # 1 if `c` is one of the characters szal_math_eval permits (digits + " +-*/.%()").
 fn _mev_valid_chars(s) {
@@ -81,7 +86,9 @@ fn _scan_number_end(d, n, start) {
 # failure: Rust's parse::<f64> takes the whole text or none of it, and f64_parse_ok stops at the second.
 fn _mev_num(d, start, end, neg, ec) {
     var len = end - start;
-    var buf = alloc(len + 2);
+    var al = load64(ec + 40);
+    var buf = alloc_via(al, len + 2);
+    if (buf == 0) { return f64_from(0); }
     var off = 0;
     if (neg == 1) { store8(buf, 45); off = 1; }
     var k = 0;
@@ -93,32 +100,29 @@ fn _mev_num(d, start, end, neg, ec) {
         k = k + 1;
     }
     store8(buf + off + len, 0);
-    if (dots > 1) {
-        _ec_seterr(ec, str_from("invalid number"));
+    var out = 0;
+    if (dots > 1 || f64_parse_ok(buf, &out) == 0) {
+        _ec_seterr(ec, "invalid number");
         return f64_from(0);
     }
-    var out = alloc(8);
-    if (f64_parse_ok(buf, out) == 0) {
-        _ec_seterr(ec, str_from("invalid number"));
-        return f64_from(0);
-    }
-    return load64(out);
+    return out;
 }
 
 # Tokenize `expr` into ec.tokens; sets ec.err on an unexpected character / bad number.
 fn _mev_tokenize(ec, expr) {
     var d = str_data(expr);
     var n = str_len(expr);
-    var tokens = vec_new();
+    var tokens = vec_new_a(load64(ec + 40));
     store64(ec, tokens);
+    if (tokens == 0) { return 0; }
     var i = 0;
     while (i < n) {
-        if (_ec_err(ec) != 0) { return 0; }
+        if (_ec_err(ec) != 0 || _call_why(load64(ec + 40)) != SZAL_CALL_FINE) { return 0; }
         var c = load8(d + i) & 0xFF;
         if (c == 32) {
             i = i + 1;
         } elif (c == 43) {
-            vec_push(tokens, _mev_tok_new(MEV_TOK_PLUS, 0)); i = i + 1;
+            _mev_tok_add(ec, MEV_TOK_PLUS, 0); i = i + 1;
         } elif (c == 45) {
             var is_unary = 0;
             if (vec_len(tokens) == 0) { is_unary = 1; } else {
@@ -130,30 +134,28 @@ fn _mev_tokenize(ec, expr) {
             if (is_unary == 1) {
                 var end = _scan_number_end(d, n, i);
                 var val = _mev_num(d, i, end, 1, ec);
-                vec_push(tokens, _mev_tok_new(MEV_TOK_NUM, val));
+                _mev_tok_add(ec, MEV_TOK_NUM, val);
                 i = end;
             } else {
-                vec_push(tokens, _mev_tok_new(MEV_TOK_MINUS, 0));
+                _mev_tok_add(ec, MEV_TOK_MINUS, 0);
             }
         } elif (c == 42) {
-            vec_push(tokens, _mev_tok_new(MEV_TOK_MUL, 0)); i = i + 1;
+            _mev_tok_add(ec, MEV_TOK_MUL, 0); i = i + 1;
         } elif (c == 47) {
-            vec_push(tokens, _mev_tok_new(MEV_TOK_DIV, 0)); i = i + 1;
+            _mev_tok_add(ec, MEV_TOK_DIV, 0); i = i + 1;
         } elif (c == 37) {
-            vec_push(tokens, _mev_tok_new(MEV_TOK_MOD, 0)); i = i + 1;
+            _mev_tok_add(ec, MEV_TOK_MOD, 0); i = i + 1;
         } elif (c == 40) {
-            vec_push(tokens, _mev_tok_new(MEV_TOK_LPAREN, 0)); i = i + 1;
+            _mev_tok_add(ec, MEV_TOK_LPAREN, 0); i = i + 1;
         } elif (c == 41) {
-            vec_push(tokens, _mev_tok_new(MEV_TOK_RPAREN, 0)); i = i + 1;
+            _mev_tok_add(ec, MEV_TOK_RPAREN, 0); i = i + 1;
         } elif ((c >= 48 && c <= 57) || c == 46) {
             var nend = _scan_number_end(d, n, i);
             var nval = _mev_num(d, i, nend, 0, ec);
-            vec_push(tokens, _mev_tok_new(MEV_TOK_NUM, nval));
+            _mev_tok_add(ec, MEV_TOK_NUM, nval);
             i = nend;
         } else {
-            var eb = str_builder_new();
-            str_builder_add_cstr(eb, "unexpected character");
-            _ec_seterr(ec, str_builder_build(eb));
+            _ec_seterr(ec, "unexpected character");
             return 0;
         }
     }
@@ -165,7 +167,7 @@ fn _mev_atom(ec) {
     var tokens = load64(ec);
     var pos = load64(ec + 8);
     if (pos >= vec_len(tokens)) {
-        _ec_seterr(ec, str_from("unexpected end of expression"));
+        _ec_seterr(ec, "unexpected end of expression");
         return f64_from(0);
     }
     var t = vec_get(tokens, pos);
@@ -176,18 +178,36 @@ fn _mev_atom(ec) {
     }
     if (ty == MEV_TOK_LPAREN) {
         store64(ec + 8, pos + 1);
+        var depth = load64(ec + 32) + 1;
+        if (depth > SZAL_MAX_NESTING) {
+            store64(ec + 48, SZAL_MCP_VALIDATION);
+            _ec_seterr(ec, _mev_too_deep(ec));
+            return f64_from(0);
+        }
+        store64(ec + 32, depth);
         var val = _mev_add_sub(ec);
         if (_ec_err(ec) != 0) { return val; }
+        store64(ec + 32, depth - 1);
         var p2 = load64(ec + 8);
         if (p2 >= vec_len(tokens) || _mev_tok_type(vec_get(tokens, p2)) != MEV_TOK_RPAREN) {
-            _ec_seterr(ec, str_from("missing closing parenthesis"));
+            _ec_seterr(ec, "missing closing parenthesis");
             return f64_from(0);
         }
         store64(ec + 8, p2 + 1);
         return val;
     }
-    _ec_seterr(ec, str_from("unexpected token"));
+    _ec_seterr(ec, "unexpected token");
     return f64_from(0);
+}
+
+fn _mev_too_deep(ec) {
+    var max[16];
+    var digits[24];
+    store64(&max, &digits);
+    store64(&max + 8, fmt_int_buf(SZAL_MAX_NESTING, &digits));
+    var text = _text3_a(load64(ec + 40), "expression is nested deeper than ", &max, " levels");
+    if (text == 0) { return "out of memory"; }
+    return str_data(text);
 }
 
 # mul_div := atom (('*'|'/'|'%') atom)*
@@ -210,7 +230,7 @@ fn _mev_mul_div(ec) {
                 var r2 = _mev_atom(ec);
                 if (_ec_err(ec) != 0) { return left; }
                 if (f64_eq(r2, f64_from(0)) == 1) {
-                    _ec_seterr(ec, str_from("division by zero"));
+                    _ec_seterr(ec, "division by zero");
                     return f64_from(0);
                 }
                 left = f64_div(left, r2);
@@ -219,7 +239,7 @@ fn _mev_mul_div(ec) {
                 var r3 = _mev_atom(ec);
                 if (_ec_err(ec) != 0) { return left; }
                 if (f64_eq(r3, f64_from(0)) == 1) {
-                    _ec_seterr(ec, str_from("modulo by zero"));
+                    _ec_seterr(ec, "modulo by zero");
                     return f64_from(0);
                 }
                 left = f64_fmod(left, r3);
@@ -255,70 +275,52 @@ fn _mev_add_sub(ec) {
     return left;
 }
 
-# Evaluate `expr`, returning the eval context (check ec.err; ec.result holds the f64 on success).
-fn _mev_eval(expr) {
-    var ec = alloc(32);
-    store64(ec, 0);
-    store64(ec + 8, 0);
-    store64(ec + 16, 0);
-    store64(ec + 24, f64_from(0));
+# Evaluate `expr` into the eval context `ec` (check ec.err; ec.result holds the f64 on success).
+fn _mev_eval(ec, expr) {
     _mev_tokenize(ec, expr);
-    if (_ec_err(ec) != 0) { return ec; }
-    var result = _mev_add_sub(ec);
-    if (_ec_err(ec) != 0) { return ec; }
-    var pos = load64(ec + 8);
     var tokens = load64(ec);
+    if (_ec_err(ec) != 0 || tokens == 0) { return 0; }
+    store64(ec + 24, _mev_add_sub(ec));
+    if (_ec_err(ec) != 0) { return 0; }
+    var pos = load64(ec + 8);
     if (pos < vec_len(tokens)) {
-        var pb = str_builder_new();
-        str_builder_add_cstr(pb, "unexpected token at position ");
-        str_builder_add_int(pb, pos);
-        _ec_seterr(ec, str_builder_build(pb));
-        return ec;
+        var text = _text3_a(load64(ec + 40), "unexpected token at position ", str_from_int_a(load64(ec + 40), pos), "");
+        if (text != 0) { _ec_seterr(ec, str_data(text)); }
     }
-    store64(ec + 24, result);
-    return ec;
-}
-
-# Format an f64 as Rust's `{}` does: the shortest digits that read back to it, never an exponent.
-fn _math_fmt_f64(val) {
-    var buf = alloc(330);
-    return str_new(buf, bayan_f64_to_display(val, buf));
+    return 0;
 }
 
 # szal_math_eval handler. Mirrors MathEval::call (math_tools.rs 21-58).
-fn _math_eval_handler(args, claims) {
-    var o = _math_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var ev = bayan_json_v_obj_get_by_cstr(o, "expression");
-    if (bayan_json_v_is_str(ev) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: expression"));
-        return str_data(e);
-    }
+fn _math_eval_handler(args, claims) { return _ans_call(args, &_math_eval_run); }
+fn _math_eval_run(al, o) {
+    var ev = _sj_get(o, "expression");
+    if (bayan_json_v_is_str(ev) == 0) { return _ans_missing(al, "expression"); }
     var expr = bayan_json_v_str(ev);
-
     if (_mev_valid_chars(expr) == 0) {
-        var ic = szal_result_error_typed(SZAL_MCP_VALIDATION,
-          str_from("expression contains invalid characters — only digits, +, -, *, /, %, (, ), . allowed"));
-        return str_data(ic);
+        return _ans_err(al, SZAL_MCP_VALIDATION,
+          "expression contains invalid characters — only digits, +, -, *, /, %, (, ), . allowed");
     }
 
-    var ec = _mev_eval(expr);
-    if (_ec_err(ec) != 0) {
-        var er = szal_result_error_typed(SZAL_MCP_INTERNAL, _ec_err(ec));
-        return str_data(er);
-    }
+    var ec[MEV_EC_SIZE];
+    memset(&ec, 0, MEV_EC_SIZE);
+    store64(&ec + 40, al);
+    store64(&ec + 48, SZAL_MCP_INTERNAL);
+    _mev_eval(&ec, expr);
+    if (_ec_err(&ec) != 0) { return _ans_err(al, load64(&ec + 48), _ec_err(&ec)); }
 
-    var val = load64(ec + 24);
-    var out = str_from("");
+    # A whole number below 2^63 as an i64, any other as Rust's `{}`: the shortest digits that read back to
+    # it, never an exponent.
+    var val = load64(&ec + 24);
+    var digits[336];
+    var shown[16];
+    store64(&shown, &digits);
     if (f64_eq(f64_fract(val), f64_from(0)) == 1
       && f64_lt(f64_abs(val), f64_from(9223372036854775807)) == 1) {
-        var iv = f64_to(val);
-        out = str_from_int(iv);
+        store64(&shown + 8, fmt_int_buf(f64_to(val), &digits));
     } else {
-        out = _math_fmt_f64(val);
+        store64(&shown + 8, bayan_f64_to_display(val, &digits));
     }
-    var r = szal_result_ok(out);
-    return str_data(r);
+    return _ans_ok(al, &shown);
 }
 
 fn _math_eval_props() {

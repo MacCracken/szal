@@ -9,9 +9,12 @@
 #   - _szal_json_is_u64 / _szal_json_int read a u64 field; a number past i64 is the largest i64, which is
 #     what szal's u64::MAX already is ("no limit" for a timeout, parity-notes §1 and §2). _szal_json_u32
 #     reads a u32 field (a count of retries, a version), of which the largest is 4294967295.
+#   - _sj_* build a document through an Allocator, mostly a tool call's memory (src/bounds.cyr), and
+#     _sj_len says how long it will be before a byte of it is written.
 #
 # Usage: include "src/json.cyr" before every other src/ module that reads or writes JSON.
-# Requires: lib/str.cyr (Str, builder), lib/bayan.cyr.
+# Requires: lib/str.cyr (Str, builder), lib/bayan.cyr, lib/freelist.cyr.
+include "src/bounds.cyr"
 
 # The UTF-8 character at d[i], for a text of n bytes (i < n): its length, 1 to 4, or 0 - k when the k
 # bytes there (1 to 3) are none. k counts the bytes that still could have begun one, so a character cut
@@ -65,21 +68,36 @@ fn _szal_utf8_ok(s) {
 
 # `s` with every sequence that is not UTF-8 replaced by U+FFFD, as Rust's String::from_utf8_lossy; `s`
 # itself when there is none.
-fn _szal_utf8_lossy(s) {
+fn _szal_utf8_lossy(s) { return _szal_utf8_lossy_a(default_alloc(), s); }
+
+# _szal_utf8_lossy through `al`; 0 when an allocation is refused.
+fn _szal_utf8_lossy_a(al, s) {
     var d = str_data(s);
     var n = str_len(s);
     var at = _szal_utf8_bad(d, 0, n);
     if (at == n) { return s; }
-    var sb = str_builder_new();
-    var from = 0;
+    var more = 0;
+    var from = at;
+    while (from < n) {
+        var gone = 0 - _szal_utf8_step(d, from, n);
+        more = more + 3 - gone;
+        from = _szal_utf8_bad(d, from + gone, n);
+    }
+    var p = alloc_via(al, n + more + 1);
+    if (p == 0) { return 0; }
+    from = 0;
+    var o = 0;
     while (at < n) {
-        if (at > from) { str_builder_add(sb, str_new(d + from, at - from)); }
-        str_builder_add_cstr(sb, "\xEF\xBF\xBD");
+        memcpy(p + o, d + from, at - from);
+        o = o + at - from;
+        memcpy(p + o, "\xEF\xBF\xBD", 3);
+        o = o + 3;
         from = at - _szal_utf8_step(d, at, n);
         at = _szal_utf8_bad(d, from, n);
     }
-    if (n > from) { str_builder_add(sb, str_new(d + from, n - from)); }
-    return str_builder_build(sb);
+    memcpy(p + o, d + from, n - from);
+    store8(p + n + more, 0);
+    return str_new_a(al, p, n + more);
 }
 
 # The JSON text (Str) of the json_v `v`, UTF-8 throughout. 0 when bayan could not build it.
@@ -91,8 +109,11 @@ fn _szal_json_build(v) {
 
 # Parse JSON text (Str) that szal wrote, or 0. Text written before 2.4.0 can hold bytes that are not
 # UTF-8; they read as U+FFFD, so a stored flow or record is not lost to them.
-fn _szal_json_parse(s) {
-    return bayan_json_v_parse(_szal_utf8_lossy(s));
+fn _szal_json_parse(s) { return _szal_json_parse_a(default_alloc(), s); }
+
+# _szal_json_parse through `al`.
+fn _szal_json_parse_a(al, s) {
+    return bayan_json_v_parse_a(al, _szal_utf8_lossy_a(al, s));
 }
 
 # 1 when `v` is an integer, in i64 or a u64 past it, else 0.
@@ -122,4 +143,192 @@ fn _szal_json_u32(v) {
     var n = _szal_json_int(v);
     if (n > 0xFFFFFFFF) { return 0xFFFFFFFF; }
     return n;
+}
+
+# --- building a document through an Allocator ---
+#
+# Each takes what bayan's own constructor takes, with C strings for keys. A refused allocation leaves the
+# document short; a call's memory remembers it, and the document is then never printed.
+
+# A new object, and a new array.
+fn _sj_obj(al) { return bayan_json_v_obj_new_a(al); }
+fn _sj_arr(al) { return bayan_json_v_arr_new_a(al); }
+
+# The value of a Str, of a C string, of an integer, of 0 or 1 as false or true, and null.
+fn _sj_str(al, s) { return bayan_json_v_str_new_a(al, s); }
+fn _sj_cstr(al, c) {
+    var s = str_from_a(al, c);
+    if (s == 0) { return 0; }
+    return bayan_json_v_str_new_a(al, s);
+}
+fn _sj_int(al, n) { return bayan_json_v_int_new_a(al, n); }
+fn _sj_bool(al, b) { return bayan_json_v_bool_new_a(al, b); }
+fn _sj_null(al) { return bayan_json_v_null_a(al); }
+
+# Put `v` under the key `k` (a C string) of the object `o`; append `v` to the array `a`. 0, or -1 when
+# that is refused, or `v` was (it is 0 then).
+fn _sj_set(al, o, k, v) {
+    if (v == 0) { return 0 - 1; }
+    return bayan_json_v_obj_set_a(al, o, str_from_a(al, k), v);
+}
+fn _sj_push(al, a, v) {
+    if (v == 0) { return 0 - 1; }
+    return bayan_json_v_arr_push_a(al, a, v);
+}
+
+# The member `k` (a C string) of the object `o`, or 0.
+fn _sj_get(o, k) { return bayan_json_v_obj_get_by_cstr(o, k); }
+
+# The first member of the object `o` whose key is the Str `k`, or 0. By the key's bytes: one with a NUL in
+# it is not cut there.
+fn _sj_get_str(o, k) { return bayan_json_v_obj_get_by_str(o, k); }
+
+# --- the length of a text before it is written ---
+
+# The first byte at or after d[i] that does not stand for itself in a JSON string of UTF-8 text: `"`, `\`,
+# below 0x20 or above 0x7F. `n` when there is none.
+fn _szal_plain_end(d, i, n) {
+    var ones = 0x0101010101010101;
+    var high = 0x8080808080808080;
+    while (i + 8 <= n) {
+        var w = load64(d + i);
+        var q = w ^ (ones * 34);
+        var b = w ^ (ones * 92);
+        # The top bit of a byte ends up set where w is below 0x20, `"`, `\` or above 0x7F, and maybe above one.
+        if ((((w - ones * 32) | (q - ones) | (b - ones)) & high) != 0) { break; }
+        i = i + 8;
+    }
+    while (i < n) {
+        var c = load8(d + i);
+        if (c == 34 || c == 92 || c < 32 || c > 127) { return i; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# The bytes that the byte `c`, no plain one and below 0x80, takes in a JSON string (`deep` = 0), and in a
+# JSON string that stands in a JSON string (`deep` = 1): `"` is `\"` and then `\\\"`, a tab `\t` and `\\t`,
+# 0x01 `\u0001` and `\\u0001`.
+fn _szal_escape_len(c, deep) {
+    if (c == 34 || c == 92) { return 2 + 2 * deep; }
+    if (c == 8 || c == 9 || c == 10 || c == 12 || c == 13) { return 2 + deep; }
+    return 6 + deep;
+}
+
+# The length of the `n` bytes at `d` in such a string, without its quotes; what is not UTF-8 counts as
+# U+FFFD.
+fn _szal_text_len(d, n, deep) {
+    var w = 0;
+    var i = 0;
+    while (i < n) {
+        var e = _szal_plain_end(d, i, n);
+        w = w + e - i;
+        i = e;
+        if (i < n) {
+            if (load8(d + i) < 0x80) {
+                w = w + _szal_escape_len(load8(d + i), deep);
+                i = i + 1;
+            } else {
+                var k = _szal_utf8_step(d, i, n);
+                if (k > 0) { w = w + k; i = i + k; } else { w = w + 3; i = i - k; }
+            }
+        }
+    }
+    return w;
+}
+
+# Write the `n` bytes at `d` to `p` as they stand in a JSON string, without the quotes, and U+FFFD for
+# what is not UTF-8: _szal_text_len(d, n, 0) bytes. Returns the end of them.
+fn _szal_text_put(p, d, n) {
+    var i = 0;
+    while (i < n) {
+        var e = _szal_plain_end(d, i, n);
+        memcpy(p, d + i, e - i);
+        p = p + e - i;
+        i = e;
+        if (i < n) {
+            var c = load8(d + i);
+            if (c < 0x80) {
+                p = _szal_escape_put(p, c);
+                i = i + 1;
+            } else {
+                var k = _szal_utf8_step(d, i, n);
+                if (k > 0) {
+                    memcpy(p, d + i, k);
+                    p = p + k;
+                    i = i + k;
+                } else {
+                    memcpy(p, "\xEF\xBF\xBD", 3);
+                    p = p + 3;
+                    i = i - k;
+                }
+            }
+        }
+    }
+    return p;
+}
+fn _szal_escape_put(p, c) {
+    var e = 0;
+    if (c == 34 || c == 92) { e = c; }
+    if (c == 8) { e = 98; }
+    if (c == 9) { e = 116; }
+    if (c == 10) { e = 110; }
+    if (c == 12) { e = 102; }
+    if (c == 13) { e = 114; }
+    store8(p, 92);
+    if (e != 0) {
+        store8(p + 1, e);
+        return p + 2;
+    }
+    memcpy(p + 1, "u00", 3);
+    store8(p + 4, load8("0123456789abcdef" + (c >> 4)));
+    store8(p + 5, load8("0123456789abcdef" + (c & 15)));
+    return p + 6;
+}
+
+# The length of the document `v` pretty-printed (bayan_json_v_build_pretty, indent 2) and that text put into a
+# JSON string. Printing can take a thousand times what the document does; this takes no memory, and the time
+# of one walk over it. `level` is 0. It nests as deep as `v` does, which bayan's parser holds to 128.
+fn _sj_len(v, level) {
+    if (v == 0) { return 4; }
+    var t = load64(v);
+    if (t == JTAG_STR) { return _sj_text_len(load64(v + 8)); }
+    if (t == JTAG_INT || t == JTAG_UINT || t == JTAG_FLOAT) {
+        var digits[64];
+        var num = load64(v + 8);
+        if (t == JTAG_FLOAT) { return bayan_f64_to_json(num, &digits); }
+        # A u64 past i64 has 19 digits, and from 10^19 on 20.
+        if (t == JTAG_UINT && num < 0) {
+            if ((num >> 1) >= 5000000000000000000) { return 20; }
+            return 19;
+        }
+        return fmt_int_buf(num, &digits);
+    }
+    if (t == JTAG_BOOL) {
+        if (load64(v + 8) == 0) { return 5; }
+        return 4;
+    }
+    if (t != JTAG_ARR && t != JTAG_OBJ) { return 4; }
+    var items = load64(v + 8);
+    var n = vec_len(items);
+    if (n == 0) { return 2; }
+    # The brackets, the commas and the last line, `\n` and its indent; then a line for each member, indented
+    # by one level more.
+    var len = 2 + n - 1 + 2 + 2 * level + n * (4 + 2 * level);
+    var i = 0;
+    while (i < n) {
+        var x = vec_get(items, i);
+        if (t == JTAG_OBJ) {
+            len = len + _sj_text_len(load64(x)) + 2;    # `: `
+            x = load64(x + 8);
+        }
+        len = len + _sj_len(x, level + 1);
+        i = i + 1;
+    }
+    return len;
+}
+# The same for the string `s`, whose quotes are `\"` each.
+fn _sj_text_len(s) {
+    if (s == 0) { return 4; }
+    return 4 + _szal_text_len(str_data(s), str_len(s), 1);
 }

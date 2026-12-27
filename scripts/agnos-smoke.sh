@@ -77,10 +77,12 @@ want() { if strings "$LOG" | grep -qF -- "$1"; then ok; else bad "missing: $1"; 
 deny() { if strings "$LOG" | grep -qE -- "$1"; then bad "$2"; else ok; fi; }
 for c in register tools-54 exec-runs exec-exit-code exec-stdout-argv exec-stderr exec-success-false \
          exec-success-true exec-both-pipes-past-the-ring exec-not-found exec-path-refused exec-stdin-eof \
-         exec-17-args-refused exec-after-refusal which-found which-missing which-path-form pid system-info \
-         cwd-root root-refuses cwd-etc file-read file-read-outside file-read-nul sha256-file file-stat \
-         exists-dir exists-absent file-write file-append dir-list dir-list-refused exec-cwd exec-cwd-back \
-         exec-cwd-gone exec-after-cwd-gone exec-cwd-outside exec-home-gone uuid; do
+         exec-17-args-refused exec-after-refusal exec-timeout exec-timeout-in-time exec-timeout-output \
+         exec-timeout-closed exec-after-timeout exec-timeout-max math-nesting which-found which-missing \
+         which-path-form pid system-info cwd-root root-refuses cwd-etc file-read file-read-outside \
+         file-read-nul sha256-file file-stat exists-dir exists-absent file-write file-append dir-list \
+         dir-list-refused exec-cwd exec-cwd-back exec-cwd-gone exec-after-cwd-gone exec-cwd-outside \
+         exec-home-gone uuid; do
     want "SZX-OK $c "
 done
 if strings "$LOG" | grep -qE "SZX-DONE pass=[0-9]+ fail=0"; then ok; else bad "SZX-DONE with fail=0"; fi

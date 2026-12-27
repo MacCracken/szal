@@ -138,6 +138,35 @@ fn t_guards(d) {
     return 0;
 }
 
+# `open` n times, as an argument.
+fn _cb_times(before, open, n, after) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, before);
+    while (n > 0) { str_builder_add_cstr(sb, open); n = n - 1; }
+    str_builder_add_cstr(sb, after);
+    return str_cstr(str_builder_build(sb));
+}
+# What ended or held up the consumer through 2.4.0 is an error of the tool (src/bounds.cyr has the limits, and
+# tests/szal_tool_limits.tcyr all of them).
+fn t_limits(d) {
+    var m = _cb_call(d, "szal_math_eval", _cb_times("{\"expression\":\"", "(", 100000, "\"}"));
+    assert(str_eq_cstr(_cb_text(m), "expression is nested deeper than 256 levels"), "100,000 parentheses");
+    var steps = _cb_times("{\"name\":\"f\",\"mode\":\"dag\",\"steps\":[", "{},", 10000, "{}]}");
+    var f = _cb_call(d, "szal_flow_create", steps);
+    assert(str_eq_cstr(_cb_text(f), "more than 10000 steps, sub-steps included"), "10,001 steps");
+    var text = "{\"text\":\"aaaaaaaaaaaaaaaa\",\"search\":\"a\",\"replace\":\"";
+    var r = _cb_call(d, "szal_text_replace", _cb_times(text, "bbbbbbbb", 200000, "\"}"));
+    assert(str_eq_cstr(_cb_text(r), "the answer would be longer than 16777216 bytes"), "25 MB");
+    var t0 = clock_now_ms();
+    var x = _cb_call(d, "szal_exec", "{\"command\":\"sleep\",\"args\":[\"20\"],\"timeout_ms\":100}");
+    assert(clock_now_ms() - t0 < 5000, "a program ends at its time limit");
+    assert_eq(_cb_is_error(x), 1, "and that is an error");
+    assert(str_contains(_cb_text(x), str_from("command timed out after 100ms")), "which says so");
+    var w = _cb_call(d, "szal_exec", "{\"command\":\"echo\",\"timeout_ms\":600001}");
+    assert(str_eq_cstr(_cb_text(w), "timeout_ms must be at most 600000"), "ten minutes are the most");
+    return 0;
+}
+
 # tools/call `name` with `args_json`; return the JSON-RPC `error` object's code, or 0 when the
 # response carries a result (the handler ran).
 fn _cb_call_rpc_code(d, name, args_json) {
@@ -202,6 +231,9 @@ fn main() {
 
     test_group("host guards");
     t_guards(d);
+
+    test_group("limits");
+    t_limits(d);
 
     test_group("arguments the stdlib refuses");
     t_refused_args(d);

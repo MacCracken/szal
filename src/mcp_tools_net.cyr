@@ -30,18 +30,16 @@
 enum NetTools {
     DEFAULT_HTTP_TIMEOUT_SECS = 30;
     DEFAULT_PORT_CHECK_TIMEOUT_MS = 3000;
+    NET_MAX_NAME = 253;            # the longest host name there is
+    NET_CURL_GRACE_MS = 2000;      # how long after its --max-time curl may still be running
 }
 
-fn _net_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
-# Lowercase ASCII copy of a Str.
-fn _net_lower(s) {
+# Lowercase ASCII copy of a Str, or 0 when refused.
+fn _net_lower(al, s) {
     var n = str_len(s);
     var d = str_data(s);
-    var buf = alloc(n);
+    var buf = alloc_via(al, n + 1);
+    if (buf == 0) { return 0; }
     var i = 0;
     while (i < n) {
         var c = load8(d + i) & 0xFF;
@@ -49,7 +47,35 @@ fn _net_lower(s) {
         store8(buf + i, c);
         i = i + 1;
     }
-    return str_new(buf, n);
+    return str_new_a(al, buf, n);
+}
+
+# 1 when the Str `s` begins, or ends, with the C string `with`, else 0.
+fn _net_begins(s, with) {
+    var n = strlen(with);
+    if (str_len(s) < n) { return 0; }
+    return memeq(str_data(s), with, n);
+}
+fn _net_ends(s, with) {
+    var n = strlen(with);
+    if (str_len(s) < n) { return 0; }
+    return memeq(str_data(s) + str_len(s) - n, with, n);
+}
+
+# 1 when the limiter at `which` of the network pool (NP_HTTP, NP_DNS, NP_PORT) allows one more call for the
+# Str `s`, 0 when the rate is exceeded, and -1, with the call refused, when there is no memory to know. Of `s`
+# no more counts than a name can be long, since the limiter keeps every key it sees.
+fn _net_rate(al, which, s) {
+    var n = str_len(s);
+    if (n > NET_MAX_NAME) { n = NET_MAX_NAME; }
+    var part[16];
+    store64(&part, str_data(s));
+    store64(&part + 8, n);
+    var key = _cstr_a(al, &part);
+    var pool = szal_net_pool();
+    if (pool == 0 || _szal_ratelimit_room(key) == 0) { _call_refuse(al, SZAL_CALL_NO_MEMORY); }
+    if (_call_why(al) != SZAL_CALL_FINE) { return 0 - 1; }
+    return _szal_ratelimit_check(load64(pool + which), key);
 }
 
 # 1 when `c` can stand in the host name of a URL: an ASCII letter or digit, `-`, `.` or `_`.
@@ -63,8 +89,8 @@ fn _net_host_byte(c) {
 # first `/`, `?` or `#`, without the user part before the last `@` and without the port. (curl 8.24 asks
 # no URL with two `@`.) An IPv6 address keeps its brackets. 0 when there is none, or when it holds a
 # character that no host name has: curl decodes `%`, and skips a third `/` after the scheme, so such a
-# URL may ask another host than it shows.
-fn _net_host(url) {
+# URL may ask another host than it shows. Through `al`.
+fn _net_host(al, url) {
     var d = str_data(url);
     var n = str_len(url);
     var from = 7;
@@ -82,23 +108,22 @@ fn _net_host(url) {
         if (i == end) { return 0; }
         i = i + 1;
         if (i < end && load8(d + i) != 58) { return 0; }
-        return str_new(d + from, i - from);
+        return str_new_a(al, d + from, i - from);
     }
     while (i < end && load8(d + i) != 58) {
         if (_net_host_byte(load8(d + i)) == 0) { return 0; }
         i = i + 1;
     }
     if (i == from) { return 0; }
-    return str_new(d + from, i - from);
+    return str_new_a(al, d + from, i - from);
 }
 
 # `host` in the one form the checks and the rate limiter compare: lower case, without the dot that may
-# end it (`localhost.` is localhost).
-fn _net_host_key(host) {
-    var lo = _net_lower(host);
-    if (str_len(lo) > 1 && load8(str_data(lo) + str_len(lo) - 1) == 46) {
-        return str_new(str_data(lo), str_len(lo) - 1);
-    }
+# end it (`localhost.` is localhost). Through `al`; 0 when refused.
+fn _net_host_key(al, host) {
+    var lo = _net_lower(al, host);
+    if (lo == 0) { return 0; }
+    if (str_len(lo) > 1 && load8(str_data(lo) + str_len(lo) - 1) == 46) { store64(lo + 8, str_len(lo) - 1); }
     return lo;
 }
 
@@ -197,8 +222,12 @@ fn _net_ipv6_kind(key) {
     var d = str_data(key);
     var e = 1;
     while (load8(d + e) != 93 && load8(d + e) != 37) { e = e + 1; }
+    var text[64];
+    if (e > 63) { return NET_HOST_BAD; }      # the longest address has 45 characters
+    memcpy(&text, d + 1, e - 1);
+    store8(&text + e - 1, 0);
     var b[16];
-    if (net_parse_ipv6(str_cstr(str_new(d + 1, e - 1)), &b) != 0) { return NET_HOST_BAD; }
+    if (net_parse_ipv6(&text, &b) != 0) { return NET_HOST_BAD; }
     var v4 = _net_ipv6_ipv4(&b);
     if (v4 >= 0) { return _net_ipv4_kind(v4); }
     var b0 = load8(&b);
@@ -220,19 +249,23 @@ fn _net_name_kind(key) {
     if (str_eq_cstr(key, "metadata.google.internal") == 1) { return NET_HOST_METADATA; }
     if (str_eq_cstr(key, "metadata.goog") == 1) { return NET_HOST_METADATA; }
     if (str_eq_cstr(key, "localhost") == 1) { return NET_HOST_PRIVATE; }
-    if (str_ends_with(key, str_from(".localhost")) == 1) { return NET_HOST_PRIVATE; }
-    if (str_starts_with(key, str_from("10.")) == 1) { return NET_HOST_PRIVATE; }
-    if (str_starts_with(key, str_from("192.168.")) == 1) { return NET_HOST_PRIVATE; }
-    if (str_starts_with(key, str_from("172.")) == 1) {
-        var octet = _net_atoi(str_substr(key, 4, str_len(key)));
+    if (_net_ends(key, ".localhost") == 1) { return NET_HOST_PRIVATE; }
+    if (_net_begins(key, "10.") == 1) { return NET_HOST_PRIVATE; }
+    if (_net_begins(key, "192.168.") == 1) { return NET_HOST_PRIVATE; }
+    if (_net_begins(key, "172.") == 1) {
+        var octet = _net_digits(str_data(key) + 4, str_len(key) - 4);
         if (octet >= 16 && octet <= 31) { return NET_HOST_PRIVATE; }
     }
     return NET_HOST_PUBLIC;
 }
 
-# The kind of `host` (from _net_host).
-fn _net_host_kind(host) {
-    var key = _net_host_key(host);
+# The kind of `host` (from _net_host), or NET_HOST_BAD when the memory to look at it is refused.
+fn _net_host_kind(al, host) {
+    var key = _net_host_key(al, host);
+    if (key == 0) { return NET_HOST_BAD; }
+    return _net_key_kind(key);
+}
+fn _net_key_kind(key) {
     if (load8(str_data(key)) == 91) { return _net_ipv6_kind(key); }
     var v4 = _net_ipv4_number(key);
     if (v4 == 0 - 2) { return NET_HOST_BAD; }
@@ -240,42 +273,33 @@ fn _net_host_kind(host) {
     return _net_name_kind(key);
 }
 
-# is_safe_url: 0 when szal_http may ask `url`, else the error it answers (a result cstr). Rust's
-# (net_tools.rs 14-60) cuts the host at the first `/` or `:` and compares its text, so a user part or
-# another way to write the address gets past it; here the host is the one curl asks (parity-notes §23).
-fn _net_refusal(url) {
-    var host = _net_host(url);
-    var kind = NET_HOST_BAD;
-    if (host != 0) { kind = _net_host_kind(host); }
-    if (kind == NET_HOST_PUBLIC) { return 0; }
-    if (kind == NET_HOST_BAD) {
-        return str_data(szal_result_error_typed(SZAL_MCP_VALIDATION,
-            str_from("the URL has no valid host: a name in ASCII, an IPv4 address or an IPv6 one in brackets")));
-    }
-    var sb = str_builder_new();
+# is_safe_url: the error szal_http answers for a host it does not ask, by its kind. Rust's (net_tools.rs
+# 14-60) cuts the host at the first `/` or `:` and compares its text, so a user part or another way to write
+# the address gets past it; here the host is the one curl asks (parity-notes §23).
+fn _net_refusal(al, host, kind) {
     if (kind == NET_HOST_METADATA) {
-        str_builder_add_cstr(sb, "requests to ");
-        str_builder_add(sb, host);
-        str_builder_add_cstr(sb, " are blocked");
-    } else {
-        str_builder_add_cstr(sb, "requests to private/internal addresses are blocked: ");
-        str_builder_add(sb, host);
+        return _ans_err3(al, SZAL_MCP_PERMISSION_DENIED, "requests to ", host, " are blocked");
     }
-    return str_data(szal_result_error_typed(SZAL_MCP_PERMISSION_DENIED, str_builder_build(sb)));
+    if (kind == NET_HOST_PRIVATE) {
+        return _ans_err3(al, SZAL_MCP_PERMISSION_DENIED,
+          "requests to private/internal addresses are blocked: ", host, "");
+    }
+    return _ans_err(al, SZAL_MCP_VALIDATION,
+      "the URL has no valid host: a name in ASCII, an IPv4 address or an IPv6 one in brackets");
 }
 
 # `line` without the CR that ends it in an HTTP header, as Rust's str::lines leaves it.
 fn _net_no_cr(line) {
     var n = str_len(line);
-    if (n > 0 && load8(str_data(line) + n - 1) == 13) { return str_new(str_data(line), n - 1); }
+    if (n > 0 && load8(str_data(line) + n - 1) == 13) { store64(line + 8, n - 1); }
     return line;
 }
 
-# What follows the first space of `line`: the status in `HTTP/1.1 200 OK`. Empty without a space.
-fn _net_second_field(line) {
-    var at = str_len(_net_first_field(line));
-    if (at == str_len(line)) { return str_new(str_data(line), 0); }
-    return str_new(str_data(line) + at + 1, str_len(line) - at - 1);
+# The status in `HTTP/1.1 200 OK`: the number behind the first space, 0 without one.
+fn _net_status_of(line) {
+    var at = _net_field_len(line);
+    if (at == str_len(line)) { return 0; }
+    return _net_digits(str_data(line) + at + 1, str_len(line) - at - 1);
 }
 
 # 1 when `s` is an HTTP token (RFC 9110, 5.6.2), which a header name and a method have to be: one or more
@@ -284,32 +308,21 @@ fn _net_is_token(s) {
     var d = str_data(s);
     var n = str_len(s);
     if (n == 0) { return 0; }
-    var signs = str_from("!#$%&'*+-.^_`|~");
     var i = 0;
     while (i < n) {
         var c = load8(d + i);
         var ok = 0;
         if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) { ok = 1; }
-        if (ok == 0 && str_contains(signs, str_new(d + i, 1)) == 0) { return 0; }
+        if (ok == 0 && memchr("!#$%&'*+-.^_`|~", c, 15) < 0) { return 0; }
         i = i + 1;
     }
     return 1;
 }
 
-# The validation error `<what>: '<s>'` (a result cstr).
-fn _net_invalid(what, s) {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, what);
-    str_builder_add_cstr(sb, ": '");
-    str_builder_add(sb, s);
-    str_builder_add_cstr(sb, "'");
-    return str_data(szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(sb)));
-}
-
 # `raw`, an answer that fills the buffer, without the line of the status code at its end, of which one to
 # three characters may be missing. A body that was cut after such a line of its own loses that: what is
-# left is always the beginning of the body, and nothing else.
-fn _net_cut_status(raw) {
+# left is always the beginning of the body, and nothing else. Through `al`.
+fn _net_cut_status(al, raw) {
     var d = str_data(raw);
     var at = str_len(raw) - 1;
     var digits = 0;
@@ -318,156 +331,155 @@ fn _net_cut_status(raw) {
         digits = digits + 1;
     }
     if (at < 0 || load8(d + at) != 10) { return raw; }
-    return str_new(d, at);
+    return str_new_a(al, d, at);
 }
 
 # szal_http: HTTP request via curl, behind the host check and the rate limit. Mirrors HttpRequest::call
 # (net_tools.rs 81-205).
-fn _http_handler(args, claims) {
-    var o = _net_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
-    var uv = bayan_json_v_obj_get_by_cstr(o, "url");
-    if (bayan_json_v_is_str(uv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: url"));
-        return str_data(e);
-    }
+fn _http_handler(args, claims) { return _ans_call(args, &_http_run); }
+fn _http_run(al, o) {
+    if (_mcp_args_nul(o) == 1) { return _ans_nul(al); }
+    var uv = _sj_get(o, "url");
+    if (bayan_json_v_is_str(uv) == 0) { return _ans_missing(al, "url"); }
     var url = bayan_json_v_str(uv);
-    if (str_starts_with(url, str_from("http://")) == 0 && str_starts_with(url, str_from("https://")) == 0) {
-        var es = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("only http:// and https:// URLs are allowed"));
-        return str_data(es);
+    if (_net_begins(url, "http://") == 0 && _net_begins(url, "https://") == 0) {
+        return _ans_err(al, SZAL_MCP_VALIDATION, "only http:// and https:// URLs are allowed");
     }
-    var refusal = _net_refusal(url);
-    if (refusal != 0) { return refusal; }
-    var host = _net_host(url);
-    if (szal_pool_check_http(szal_net_pool(), str_cstr(_net_host_key(host))) == 0) {
-        var rb = str_builder_new();
-        str_builder_add_cstr(rb, "rate limit exceeded for host: ");
-        str_builder_add(rb, host);
-        var er = szal_result_error_typed(SZAL_MCP_TIMEOUT, str_builder_build(rb));
-        return str_data(er);
+    var host = _net_host(al, url);
+    var kind = NET_HOST_BAD;
+    if (host != 0) { kind = _net_host_kind(al, host); }
+    if (kind != NET_HOST_PUBLIC) { return _net_refusal(al, host, kind); }
+    var key = _net_host_key(al, host);
+    if (key == 0) { return 0; }
+    if (_net_rate(al, NP_HTTP, key) != 1) {
+        return _ans_err3(al, SZAL_MCP_TIMEOUT, "rate limit exceeded for host: ", host, "");
     }
 
-    var method = "GET";
-    var mv = bayan_json_v_obj_get_by_cstr(o, "method");
+    var method = str_from_a(al, "GET");
+    var mv = _sj_get(o, "method");
     if (bayan_json_v_is_str(mv) == 1) {
-        if (_net_is_token(bayan_json_v_str(mv)) == 0) { return _net_invalid("invalid method", bayan_json_v_str(mv)); }
-        method = str_cstr(bayan_json_v_str(mv));
+        method = bayan_json_v_str(mv);
+        if (_net_is_token(method) == 0) { return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid method: '", method, "'"); }
     }
+    var head = str_eq_cstr(method, "HEAD");
     var body = 0;
-    var bv = bayan_json_v_obj_get_by_cstr(o, "body");
+    var bv = _sj_get(o, "body");
     if (bayan_json_v_is_str(bv) == 1) { body = bayan_json_v_str(bv); }
     # curl has no request for a HEAD with a body: `-I` and `--data-raw` exclude each other, and without
     # `-I` it waits for the body of the answer. An empty one is left out.
-    if (body != 0 && streq(method, "HEAD") == 1) {
-        if (str_len(body) > 0) {
-            return str_data(szal_result_error_typed(SZAL_MCP_VALIDATION,
-                str_from("a HEAD request cannot carry a body")));
-        }
+    if (body != 0 && head == 1) {
+        if (str_len(body) > 0) { return _ans_err(al, SZAL_MCP_VALIDATION, "a HEAD request cannot carry a body"); }
         body = 0;
     }
-    var timeout = DEFAULT_HTTP_TIMEOUT_SECS;
-    var tv = bayan_json_v_obj_get_by_cstr(o, "timeout_secs");
-    if (_szal_json_is_u64(tv) == 1) { timeout = _szal_json_int(tv); }
-    var tb = str_builder_new();
-    str_builder_add_int(tb, timeout);
-    var timeout_c = str_cstr(str_builder_build(tb));
+    var secs = 0;
+    var too_long = _ans_time_arg(o, "timeout_secs", DEFAULT_HTTP_TIMEOUT_SECS, SZAL_MAX_TIMEOUT_SECS, &secs);
+    if (too_long != 0) { return too_long; }
+    # 0 is "no limit" to curl.
+    if (secs == 0) { secs = SZAL_MAX_TIMEOUT_SECS; }
+    var secs_c[24];
+    store8(&secs_c + fmt_int_buf(secs, &secs_c), 0);
 
-    var argv = vec_new();
-    vec_push(argv, "curl");
-    vec_push(argv, "-s");
-    vec_push(argv, "-S");
-    vec_push(argv, "-g");              # one URL, the one checked: no `[1-9]` or `{a,b}` in it
-    vec_push(argv, "-w");
-    vec_push(argv, "\n%{http_code}");
-    vec_push(argv, "-X");
-    vec_push(argv, method);
+    var argv = vec_new_a(al);
+    if (argv == 0) { return 0; }
+    vec_push_a(al, argv, "curl");
+    vec_push_a(al, argv, "-s");
+    vec_push_a(al, argv, "-S");
+    vec_push_a(al, argv, "-g");              # one URL, the one checked: no `[1-9]` or `{a,b}` in it
+    vec_push_a(al, argv, "-w");
+    vec_push_a(al, argv, "\n%{http_code}");
+    vec_push_a(al, argv, "-X");
+    vec_push_a(al, argv, _cstr_a(al, method));
     # curl waits for a body after `-X HEAD`, and fails without one. `-I` tells it that none comes, and
     # prints the headers as one, which `-D -` does already.
-    if (streq(method, "HEAD") == 1) {
-        vec_push(argv, "-I");
-        vec_push(argv, "-o");
-        vec_push(argv, "/dev/null");
+    if (head == 1) {
+        vec_push_a(al, argv, "-I");
+        vec_push_a(al, argv, "-o");
+        vec_push_a(al, argv, "/dev/null");
     }
-    vec_push(argv, "--max-time");
-    vec_push(argv, timeout_c);
-    vec_push(argv, "-D");
-    vec_push(argv, "-");
+    vec_push_a(al, argv, "--max-time");
+    vec_push_a(al, argv, &secs_c);
+    vec_push_a(al, argv, "-D");
+    vec_push_a(al, argv, "-");
 
-    var hv = bayan_json_v_obj_get_by_cstr(o, "headers");
-    if (bayan_json_v_is_obj(hv) == 1) {
-        var pairs = load64(hv + 8);
-        var hn = vec_len(pairs);
-        var hi = 0;
-        while (hi < hn) {
-            var pair = vec_get(pairs, hi);
-            hi = hi + 1;
-            var key = load64(pair);
-            var valv = load64(pair + 8);
-            if (bayan_json_v_is_str(valv) == 1) {
-                var val = bayan_json_v_str(valv);
-                if (_net_has_crlf(key) == 1 || _net_has_crlf(val) == 1) {
-                    var hb = str_builder_new();
-                    str_builder_add_cstr(hb, "header '");
-                    str_builder_add(hb, key);
-                    str_builder_add_cstr(hb, "' contains invalid newline characters");
-                    var eh = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(hb));
-                    return str_data(eh);
-                }
-                if (_net_is_token(key) == 0) { return _net_invalid("invalid header name", key); }
-                var kb = str_builder_new();
-                str_builder_add(kb, key);
-                str_builder_add_cstr(kb, ": ");
-                str_builder_add(kb, val);
-                vec_push(argv, "-H");
-                vec_push(argv, str_cstr(str_builder_build(kb)));
+    var hv = _sj_get(o, "headers");
+    var hn = bayan_json_v_obj_len(hv);
+    var hi = 0;
+    while (hi < hn) {
+        var name = bayan_json_v_obj_key(hv, hi);
+        var valv = bayan_json_v_obj_val(hv, hi);
+        hi = hi + 1;
+        if (bayan_json_v_is_str(valv) == 1) {
+            var val = bayan_json_v_str(valv);
+            if (_net_has_crlf(name) == 1 || _net_has_crlf(val) == 1) {
+                return _ans_err3(al, SZAL_MCP_VALIDATION, "header '", name, "' contains invalid newline characters");
             }
+            if (_net_is_token(name) == 0) {
+                return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid header name: '", name, "'");
+            }
+            vec_push_a(al, argv, "-H");
+            if (vec_push_a(al, argv, _net_header(al, name, val)) != 0) { return 0; }
         }
     }
     if (body != 0) {
-        vec_push(argv, "--data-raw");  # `-d` sends a file's content for a body that starts with `@`
-        vec_push(argv, str_cstr(body));
+        vec_push_a(al, argv, "--data-raw");  # `-d` sends a file's content for a body that starts with `@`
+        vec_push_a(al, argv, _cstr_a(al, body));
     }
-    vec_push(argv, str_cstr(url));
+    vec_push_a(al, argv, _cstr_a(al, url));
+    if (_call_why(al) != SZAL_CALL_FINE) { return 0; }
 
-    var res = _proc_run(argv, 0);
-    if (load64(res + 24) != 1) {
-        var ef = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_from("failed to execute curl"));
-        return str_data(ef);
+    # curl ends by itself at --max-time, and says so. The deadline behind it is for one that does not.
+    var res = _proc_run(al, argv, 0, secs * 1000 + NET_CURL_GRACE_MS);
+    if (res == 0) { return 0; }
+    if (load64(res + 24) == SZAL_PROC_LATE) {
+        return _ans_err3(al, SZAL_MCP_TIMEOUT, "curl timed out after ", str_from_int_a(al, secs), "s");
     }
-    var raw = load64(res + 8);
-    var err = load64(res + 16);
+    if (load64(res + 24) != SZAL_PROC_RAN) { return _ans_err(al, SZAL_MCP_IO_ERROR, "failed to execute curl"); }
+    return _net_answer(al, load64(res), load64(res + 8), load64(res + 16));
+}
+
+# `<name>: <value>` as a cstr, or "" when refused.
+fn _net_header(al, name, val) {
+    var n = str_len(name);
+    var p = alloc_via(al, n + 2 + str_len(val) + 1);
+    if (p == 0) { return ""; }
+    memcpy(p, str_data(name), n);
+    memcpy(p + n, ": ", 2);
+    memcpy(p + n + 2, str_data(val), str_len(val));
+    store8(p + n + 2 + str_len(val), 0);
+    return p;
+}
+
+# What szal_http answers when curl ended with `code`, having written `raw` and `err` (Strs).
+fn _net_answer(al, code, raw, err) {
+    if (raw == 0 || err == 0) { return 0; }
     # An answer past what _proc_run keeps ends without the status code that -w writes, or with a part of
     # it, and curl then reports that it could not write the rest: no failure. The status is in the first
     # line as well.
     var cut = 0;
     if (str_len(raw) >= PROC_BUF_SIZE) {
         cut = 1;
-        raw = _net_cut_status(raw);
+        raw = _net_cut_status(al, raw);
+        if (raw == 0) { return 0; }
     }
     # The headers go up to the first empty line, then the body, then the status code on a line of its own.
-    var lines = str_split(raw, 10);
+    var lines = str_split_a(al, raw, 10);
+    if (lines == 0) { return 0; }
     var nl = vec_len(lines);
     var status_code = 0;
     if (cut == 1) {
-        status_code = _net_atoi(_net_second_field(vec_get(lines, 0)));
+        status_code = _net_status_of(vec_get(lines, 0));
     } elif (nl > 0) {
         nl = nl - 1;
-        status_code = _net_atoi(vec_get(lines, nl));
+        status_code = _net_digits(str_data(vec_get(lines, nl)), str_len(vec_get(lines, nl)));
     }
     # Without a status there was no answer, also when curl says nothing about it.
-    if (load64(res) != 0 && ((str_len(err) > 0 && cut == 0) || status_code == 0)) {
-        var fb = str_builder_new();
-        str_builder_add_cstr(fb, "curl failed: ");
-        str_builder_add(fb, err);
-        if (str_len(err) == 0) {
-            str_builder_add_cstr(fb, "exit code ");
-            str_builder_add_int(fb, load64(res));
-        }
-        return str_data(szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(fb)));
+    if (code != 0 && ((str_len(err) > 0 && cut == 0) || status_code == 0)) {
+        if (str_len(err) > 0) { return _ans_err3(al, SZAL_MCP_IO_ERROR, "curl failed: ", err, ""); }
+        return _ans_err3(al, SZAL_MCP_IO_ERROR, "curl failed: exit code ", str_from_int_a(al, code), "");
     }
-    var headers = bayan_json_v_arr_new();
-    var bodyb = str_builder_new();
+    var headers = _sj_arr(al);
+    var body = str_builder_new_a(al);
+    if (body == 0) { return 0; }
     var in_headers = 1;
     var first_body = 1;
     var li = 0;
@@ -475,21 +487,18 @@ fn _http_handler(args, claims) {
         var line = _net_no_cr(vec_get(lines, li));
         li = li + 1;
         if (in_headers == 1) {
-            if (str_len(line) == 0) { in_headers = 0; } else {
-                bayan_json_v_arr_push(headers, bayan_json_v_str_new(line));
-            }
+            if (str_len(line) == 0) { in_headers = 0; } else { _sj_push(al, headers, _sj_str(al, line)); }
         } else {
-            if (first_body == 0) { str_builder_add_byte(bodyb, 10); }
-            str_builder_add(bodyb, line);
+            if (first_body == 0) { str_builder_add_byte_a(al, body, 10); }
+            str_builder_add_a(al, body, line);
             first_body = 0;
         }
     }
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("status_code"), bayan_json_v_int_new(status_code));
-    bayan_json_v_obj_set(out, str_from("headers"), headers);
-    bayan_json_v_obj_set(out, str_from("body"), bayan_json_v_str_new(str_builder_build(bodyb)));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "status_code", _sj_int(al, status_code));
+    _sj_set(al, out, "headers", headers);
+    _sj_set(al, out, "body", _sj_str(al, str_builder_build_a(al, body)));
+    return _ans_json(al, out);
 }
 
 # 1 if a Str contains CR or LF.
@@ -505,10 +514,8 @@ fn _net_has_crlf(s) {
     return 0;
 }
 
-# Parse a leading non-negative integer from a Str (0 if none).
-fn _net_atoi(s) {
-    var d = str_data(s);
-    var n = str_len(s);
+# The non-negative integer that the `n` bytes at `d` begin with (0 if none).
+fn _net_digits(d, n) {
     var v = 0;
     var i = 0;
     while (i < n) {
@@ -518,86 +525,81 @@ fn _net_atoi(s) {
     return v;
 }
 
-# What szal_dns_lookup answers when `hostname` has no address (a result cstr).
-fn _dns_failed(hostname) {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "DNS lookup failed for ");
-    str_builder_add(sb, hostname);
-    return str_data(szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(sb)));
-}
-
 # szal_dns_lookup: resolve a hostname (via `getent ahosts`). Mirrors DnsLookup::call (net_tools.rs 221-258).
-fn _dns_handler(args, claims) {
-    var o = _net_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
-    var hv = bayan_json_v_obj_get_by_cstr(o, "hostname");
-    if (bayan_json_v_is_str(hv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: hostname"));
-        return str_data(e);
-    }
+fn _dns_handler(args, claims) { return _ans_call(args, &_dns_run); }
+fn _dns_run(al, o) {
+    if (_mcp_args_nul(o) == 1) { return _ans_nul(al); }
+    var hv = _sj_get(o, "hostname");
+    if (bayan_json_v_is_str(hv) == 0) { return _ans_missing(al, "hostname"); }
     var hostname = bayan_json_v_str(hv);
-    if (szal_pool_check_dns(szal_net_pool(), str_cstr(hostname)) == 0) {
-        var rb = str_builder_new();
-        str_builder_add_cstr(rb, "rate limit exceeded for DNS: ");
-        str_builder_add(rb, hostname);
-        var er = szal_result_error_typed(SZAL_MCP_TIMEOUT, str_builder_build(rb));
-        return str_data(er);
+    if (_net_rate(al, NP_DNS, hostname) != 1) {
+        return _ans_err3(al, SZAL_MCP_TIMEOUT, "rate limit exceeded for DNS: ", hostname, "");
     }
 
-    # To getent that is an option, and no name.
-    if (str_len(hostname) > 0 && load8(str_data(hostname)) == 45) { return _dns_failed(hostname); }
+    # To getent a name that starts with `-` is an option.
+    if (_net_begins(hostname, "-") == 1) { return _ans_no_address(al, hostname); }
 
-    var argv = vec_new();
-    vec_push(argv, "getent");
-    vec_push(argv, "ahosts");
-    vec_push(argv, str_cstr(hostname));
-    var res = _proc_run(argv, 0);
-    if (load64(res + 24) != 1 || load64(res) != 0 || str_len(load64(res + 8)) == 0) { return _dns_failed(hostname); }
+    var argv = vec_new_a(al);
+    if (argv == 0) { return 0; }
+    vec_push_a(al, argv, "getent");
+    vec_push_a(al, argv, "ahosts");
+    vec_push_a(al, argv, _cstr_a(al, hostname));
+    if (_call_why(al) != SZAL_CALL_FINE) { return 0; }
+    var res = _proc_run(al, argv, 0, _proc_helper_ms);
+    if (res == 0) { return 0; }
+    if (load64(res + 24) == SZAL_PROC_LATE) { return _ans_helper_late("getent"); }
+    if (load64(res + 24) != SZAL_PROC_RAN || load64(res) != 0) { return _ans_no_address(al, hostname); }
+    if (load64(res + 8) == 0) { return 0; }
+    if (str_len(load64(res + 8)) == 0) { return _ans_no_address(al, hostname); }
 
     # Collect the first whitespace-delimited field (the IP) of each line; dedup.
-    var seen = map_new_str();
-    var arr = bayan_json_v_arr_new();
-    var lines = str_split(load64(res + 8), 10);
+    var seen = map_new_str_a(al);
+    var arr = _sj_arr(al);
+    var lines = str_split_a(al, load64(res + 8), 10);
+    if (seen == 0 || lines == 0) { return 0; }
     var n = vec_len(lines);
     var i = 0;
     while (i < n) {
-        var line = vec_get(lines, i);
+        var ip = vec_get(lines, i);
+        store64(ip + 8, _net_field_len(ip));
         i = i + 1;
-        var ip = _net_first_field(line);
         if (str_len(ip) > 0) {
             if (map_get(seen, ip) == 0) {
-                map_set(seen, ip, 1);
-                bayan_json_v_arr_push(arr, bayan_json_v_str_new(ip));
+                if (map_set_a(al, seen, ip, 1) != 0) { return 0; }
+                _sj_push(al, arr, _sj_str(al, ip));
             }
         }
     }
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("hostname"), bayan_json_v_str_new(hostname));
-    bayan_json_v_obj_set(out, str_from("addresses"), arr);
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "hostname", _sj_str(al, hostname));
+    _sj_set(al, out, "addresses", arr);
+    return _ans_json(al, out);
 }
 
-# First whitespace-delimited field of a line (Str).
-fn _net_first_field(line) {
+# What szal_dns_lookup answers when `hostname` has no address.
+fn _ans_no_address(al, hostname) {
+    return _ans_err3(al, SZAL_MCP_IO_ERROR, "DNS lookup failed for ", hostname, "");
+}
+
+# The length of the first whitespace-delimited field of a line (Str).
+fn _net_field_len(line) {
     var d = str_data(line);
     var n = str_len(line);
     var i = 0;
     while (i < n) {
         var c = load8(d + i) & 0xFF;
-        if (c == 32 || c == 9) { return str_new(d, i); }
+        if (c == 32 || c == 9) { return i; }
         i = i + 1;
     }
-    return line;
+    return n;
 }
 
 # Parse a dotted-quad IPv4 host into a net-order u32 address, or -1 if not a dotted quad.
 fn _net_parse_ipv4(host) {
     var d = str_data(host);
     var n = str_len(host);
-    var octs = alloc(32);
+    var octs[32];
     var count = 0;
     var cur = 0;
     var got = 0;
@@ -608,58 +610,42 @@ fn _net_parse_ipv4(host) {
         if (c >= 48 && c <= 57) { cur = cur * 10 + (c - 48); got = 1; }
         elif (c == 46) {
             if (got == 0 || cur > 255 || count >= 4) { return (0 - 1); }
-            store64(octs + count * 8, cur);
+            store64(&octs + count * 8, cur);
             count = count + 1;
             cur = 0;
             got = 0;
         } else { return (0 - 1); }
     }
     if (got == 0 || cur > 255 || count != 3) { return (0 - 1); }
-    store64(octs + 3 * 8, cur);
-    var o1 = load64(octs);
-    var o2 = load64(octs + 8);
-    var o3 = load64(octs + 16);
-    var o4 = load64(octs + 24);
+    store64(&octs + 3 * 8, cur);
+    var o1 = load64(&octs);
+    var o2 = load64(&octs + 8);
+    var o3 = load64(&octs + 16);
+    var o4 = load64(&octs + 24);
     return o1 | (o2 << 8) | (o3 << 16) | (o4 << 24);
 }
 
 # szal_port_check: is a TCP port open on a dotted-quad host? Mirrors PortCheck::call (net_tools.rs 278-331).
-fn _port_check_handler(args, claims) {
-    var o = _net_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var host = str_from("127.0.0.1");
-    var hv = bayan_json_v_obj_get_by_cstr(o, "host");
+fn _port_check_handler(args, claims) { return _ans_call(args, &_port_check_run); }
+fn _port_check_run(al, o) {
+    var host = str_from_a(al, "127.0.0.1");
+    var hv = _sj_get(o, "host");
     if (bayan_json_v_is_str(hv) == 1) { host = bayan_json_v_str(hv); }
 
-    var pv = bayan_json_v_obj_get_by_cstr(o, "port");
-    if (_szal_json_is_u64(pv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: port"));
-        return str_data(e);
-    }
+    var pv = _sj_get(o, "port");
+    if (_szal_json_is_u64(pv) == 0) { return _ans_missing(al, "port"); }
     var port = _szal_json_int(pv);
-    if (port > 65535) {
-        var rb = str_builder_new();
-        str_builder_add_cstr(rb, "port ");
-        str_builder_add_int(rb, port);
-        str_builder_add_cstr(rb, " out of range (0-65535)");
-        var er = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(rb));
-        return str_data(er);
-    }
-    var timeout_ms = DEFAULT_PORT_CHECK_TIMEOUT_MS;
-    var tv = bayan_json_v_obj_get_by_cstr(o, "timeout_ms");
-    if (_szal_json_is_u64(tv) == 1) { timeout_ms = _szal_json_int(tv); }
+    var port_s = str_from_int_a(al, port);
+    if (port > 65535) { return _ans_err3(al, SZAL_MCP_VALIDATION, "port ", port_s, " out of range (0-65535)"); }
+    var ms = 0;
+    var too_long = _ans_time_arg(o, "timeout_ms", DEFAULT_PORT_CHECK_TIMEOUT_MS, SZAL_MAX_TIMEOUT_MS, &ms);
+    if (too_long != 0) { return too_long; }
 
-    var kb = str_builder_new();
-    str_builder_add(kb, host);
-    str_builder_add_byte(kb, 58);
-    str_builder_add_int(kb, port);
-    var key = str_builder_build(kb);
-    if (szal_pool_check_port(szal_net_pool(), str_cstr(key)) == 0) {
-        var rb2 = str_builder_new();
-        str_builder_add_cstr(rb2, "rate limit exceeded for port check: ");
-        str_builder_add(rb2, key);
-        var er2 = szal_result_error_typed(SZAL_MCP_TIMEOUT, str_builder_build(rb2));
-        return str_data(er2);
+    if (port_s == 0) { return 0; }
+    var key = _net_host_port(al, host, port_s);
+    if (key == 0) { return 0; }
+    if (_net_rate(al, NP_PORT, key) != 1) {
+        return _ans_err3(al, SZAL_MCP_TIMEOUT, "rate limit exceeded for port check: ", key, "");
     }
 
     var open = 0;
@@ -668,17 +654,23 @@ fn _port_check_handler(args, claims) {
         var sr_t, sr_v = tcp_socket();
         if (is_ok(sr_t) == 1) {
             var fd = result_unwrap(sr_t, sr_v);
-            if (net_connect_nb(fd, addr, port, timeout_ms) == _NET_CONN_NB_OK) { open = 1; }
+            if (net_connect_nb(fd, addr, port, ms) == _NET_CONN_NB_OK) { open = 1; }
             sock_close(fd);
         }
     }
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("host"), bayan_json_v_str_new(host));
-    bayan_json_v_obj_set(out, str_from("port"), bayan_json_v_int_new(port));
-    bayan_json_v_obj_set(out, str_from("open"), bayan_json_v_bool_new(open));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "host", _sj_str(al, host));
+    _sj_set(al, out, "port", _sj_int(al, port));
+    _sj_set(al, out, "open", _sj_bool(al, open));
+    return _ans_json(al, out);
+}
+
+# `<host>:<port>` as a Str, or 0 when refused.
+fn _net_host_port(al, host, port_s) {
+    var tail = _text3_a(al, ":", port_s, "");
+    if (tail == 0) { return 0; }
+    return _text3_a(al, "", host, str_data(tail));
 }
 
 # Uppercase hex digit for a 0-15 nibble.
@@ -694,78 +686,81 @@ fn _net_unhex(c) {
 }
 
 # szal_url_encode: percent-encode/decode. Mirrors UrlEncode::call (net_tools.rs 350-413).
-fn _url_encode_handler(args, claims) {
-    var o = _net_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var iv = bayan_json_v_obj_get_by_cstr(o, "input");
-    if (bayan_json_v_is_str(iv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: input"));
-        return str_data(e);
-    }
+fn _url_encode_handler(args, claims) { return _ans_call(args, &_url_encode_run); }
+fn _url_encode_run(al, o) {
+    var iv = _sj_get(o, "input");
+    if (bayan_json_v_is_str(iv) == 0) { return _ans_missing(al, "input"); }
     var input = bayan_json_v_str(iv);
-    var op = "encode";
-    var ov = bayan_json_v_obj_get_by_cstr(o, "operation");
-    if (bayan_json_v_is_str(ov) == 1) { op = str_cstr(bayan_json_v_str(ov)); }
-
-    if (streq(op, "encode") == 1) {
-        var sb = str_builder_new();
-        var d = str_data(input);
-        var n = str_len(input);
-        var i = 0;
-        while (i < n) {
-            var c = load8(d + i) & 0xFF;
-            i = i + 1;
-            var keep = 0;
-            if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { keep = 1; }
-            if (c == 45 || c == 95 || c == 46 || c == 126) { keep = 1; }
-            if (keep == 1) { str_builder_add_byte(sb, c); } else {
-                str_builder_add_byte(sb, 37);
-                str_builder_add_byte(sb, _net_hex((c >> 4) & 0xF));
-                str_builder_add_byte(sb, _net_hex(c & 0xF));
-            }
+    var ov = _sj_get(o, "operation");
+    if (bayan_json_v_is_str(ov) == 1) {
+        var op = bayan_json_v_str(ov);
+        if (str_eq_cstr(op, "decode") == 1) { return _url_decode(al, input); }
+        if (str_eq_cstr(op, "encode") == 0) {
+            return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid operation: ", op, "");
         }
-        var re = szal_result_ok(str_builder_build(sb));
-        return str_data(re);
     }
-    if (streq(op, "decode") == 1) {
-        var sb2 = str_builder_new();
-        var d2 = str_data(input);
-        var n2 = str_len(input);
-        var i2 = 0;
-        while (i2 < n2) {
-            var c2 = load8(d2 + i2) & 0xFF;
-            if (c2 == 37 && i2 + 2 < n2) {
-                var h1 = _net_unhex(load8(d2 + i2 + 1) & 0xFF);
-                var h2 = _net_unhex(load8(d2 + i2 + 2) & 0xFF);
-                if (h1 >= 0 && h2 >= 0) {
-                    str_builder_add_byte(sb2, (h1 << 4) | h2);
-                    i2 = i2 + 3;
-                } else {
-                    str_builder_add_byte(sb2, 37);
-                    i2 = i2 + 1;
-                }
-            } elif (c2 == 43) {
-                str_builder_add_byte(sb2, 32);
-                i2 = i2 + 1;
-            } else {
-                str_builder_add_byte(sb2, c2);
-                i2 = i2 + 1;
-            }
-        }
-        var decoded = str_builder_build(sb2);
-        if (_szal_utf8_ok(decoded) == 0) {
-            var du = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("decoded bytes are not valid UTF-8"));
-            return str_data(du);
-        }
-        var rd = szal_result_ok(decoded);
-        return str_data(rd);
-    }
+    return _url_encode(al, input);
+}
 
-    var sb3 = str_builder_new();
-    str_builder_add_cstr(sb3, "invalid operation: ");
-    str_builder_add_cstr(sb3, op);
-    var rv = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(sb3));
-    return str_data(rv);
+# 1 when the byte `c` stands for itself in an encoded text: a letter, a digit or `-_.~`.
+fn _url_plain(c) {
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { return 1; }
+    if (c == 45 || c == 95 || c == 46 || c == 126) { return 1; }
+    return 0;
+}
+
+fn _url_encode(al, input) {
+    var d = str_data(input);
+    var n = str_len(input);
+    var len = n * 3;
+    var i = 0;
+    while (i < n) {
+        if (_url_plain(load8(d + i)) == 1) { len = len - 2; }
+        i = i + 1;
+    }
+    if (len > SZAL_MAX_ANSWER) { return _call_refuse(al, SZAL_CALL_ANSWER); }
+    var p = alloc_via(al, len + 1);
+    if (p == 0) { return 0; }
+    var o = 0;
+    i = 0;
+    while (i < n) {
+        var c = load8(d + i);
+        i = i + 1;
+        if (_url_plain(c) == 1) {
+            store8(p + o, c);
+            o = o + 1;
+        } else {
+            store8(p + o, 37);
+            store8(p + o + 1, _net_hex(c >> 4));
+            store8(p + o + 2, _net_hex(c & 0xF));
+            o = o + 3;
+        }
+    }
+    return _ans_ok(al, str_new_a(al, p, len));
+}
+
+fn _url_decode(al, input) {
+    var d = str_data(input);
+    var n = str_len(input);
+    var p = alloc_via(al, n + 1);
+    if (p == 0) { return 0; }
+    var o = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(d + i);
+        var step = 1;
+        if (c == 43) { c = 32; }
+        elif (c == 37 && i + 2 < n) {
+            var h1 = _net_unhex(load8(d + i + 1));
+            var h2 = _net_unhex(load8(d + i + 2));
+            if (h1 >= 0 && h2 >= 0) { c = (h1 << 4) | h2; step = 3; }
+        }
+        store8(p + o, c);
+        o = o + 1;
+        i = i + step;
+    }
+    if (_szal_utf8_bad(p, 0, o) != o) { return _ans_err(al, SZAL_MCP_VALIDATION, "decoded bytes are not valid UTF-8"); }
+    return _ans_ok(al, str_new_a(al, p, o));
 }
 
 # --- schema property builders ---
@@ -782,7 +777,7 @@ fn _http_props() {
     vec_push(v, schema_prop_new("body",
         "{ \"type\": \"string\", \"description\": \"Request body (for POST/PUT/PATCH)\" }"));
     vec_push(v, schema_prop_new("timeout_secs",
-        "{ \"type\": \"integer\", \"description\": \"Timeout in seconds (default: 30)\" }"));
+        "{ \"type\": \"integer\", \"description\": \"Timeout in seconds (default: 30, max: 600)\" }"));
     return v;
 }
 
@@ -798,7 +793,7 @@ fn _port_props() {
         "{ \"type\": \"string\", \"description\": \"Host to check (default: 127.0.0.1)\" }"));
     vec_push(v, schema_prop_new("port", "{ \"type\": \"integer\", \"description\": \"TCP port number\" }"));
     vec_push(v, schema_prop_new("timeout_ms",
-        "{ \"type\": \"integer\", \"description\": \"Connection timeout in ms (default: 3000)\" }"));
+        "{ \"type\": \"integer\", \"description\": \"Connection timeout in ms (default: 3000, max: 600000)\" }"));
     return v;
 }
 

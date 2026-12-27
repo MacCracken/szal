@@ -66,6 +66,16 @@ fn main() {
     assert_eq(uuid_parse_ok(ghi, glo), 0, "non-hex digit rejected");
     var nhi, nlo = uuid_parse("550e8400-e29b-41d4-a716_446655440000");
     assert_eq(uuid_parse_ok(nhi, nlo), 0, "wrong separator rejected");
+    # From a Str, which has no end but its length: one of 37 characters or 35 is none.
+    var text = str_from("550e8400-e29b-41d4-a716-4466554400001");
+    var xhi, xlo = _uuid_parse_str(text);
+    assert_eq(uuid_parse_ok(xhi, xlo), 0, "37 characters rejected");
+    store64(text + 8, 35);
+    var yhi, ylo = _uuid_parse_str(text);
+    assert_eq(uuid_parse_ok(yhi, ylo), 0, "35 rejected, whatever stands behind them");
+    store64(text + 8, 36);
+    var vhi, vlo = _uuid_parse_str(text);
+    assert(vhi == 0x550e8400e29b41d4 && vlo == 0xa716446655440000, "36 are one");
     var zhi, zlo = uuid_parse(0);
     assert_eq(uuid_parse_ok(zhi, zlo), 0, "null pointer rejected");
 

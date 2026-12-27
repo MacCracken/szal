@@ -7,6 +7,123 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.1] — 2026-12-27
+
+**No single tool call ends its host any more, fills its memory or holds it up without end.** A host that serves
+szal's tools, such as hoosh, should take this release: with 2.4.0 one request with 3,000 opening parentheses ends
+the process that hosts them. No tool, parameter or public function is added, removed or renamed, and `tools/list`
+differs in three texts only, which name the largest time limit.
+
+What a host gets:
+- **A call past a limit is an error of the tool**, with the text below, and so is memory that the system refuses,
+  at whatever point of the call. The limits stand in one place, `src/bounds.cyr`, and in one table,
+  `docs/guides/limits.md`.
+- **A call gives its memory back.** Only the answer stays on the host's heap. 2.4.0 kept everything: 1 MB for each
+  `szal_sha256` and `szal_wc` of a file, 267 KB for a `szal_git_status`, 134 KB for a `szal_exec`. 249,042 mixed
+  calls in one process end well in 6 GB of address space, where 2.4.0 crashed after 103,805.
+- **`timeout_ms` of `szal_exec` is a limit now.** 2.4.0 read it and let the program run.
+- **Time grows with what a call is given**, no longer with its square, in the five places where it did.
+
+3,685 assertions across 53 test files (2.4.0: 2,200 across 49), 5 fuzz harnesses (358,610 properties) and 15
+benchmarks, 0 failures. The agnos smoke passes 53 gates on agnos 1.58.2 to 1.58.4 (it was 46). 61,000 random
+calls, valid and broken, to all 54 tools gave the answers of 2.4.0 but for the changes named below. `rust-old/`
+untouched.
+
+### The limits
+| Limit | Tools | Error |
+|---|---|---|
+| 16 MiB of answer, its whole JSON text | every tool | `the answer would be longer than 16777216 bytes` |
+| 512 MiB of memory for one call | every tool | `the call would need more than 536870912 bytes of memory` |
+| memory the system refuses | every tool | `out of memory` (`internal`, may be tried again) |
+| 256 parentheses open at once | `szal_math_eval` | `expression is nested deeper than 256 levels` |
+| 10,000 steps, sub-steps counted | the flow and step tools | `more than 10000 steps, sub-steps included` |
+| `timeout_ms` of 600,000 | `szal_exec`, `szal_port_check` | `timeout_ms must be at most 600000` |
+| `timeout_secs` of 600 | `szal_http` | `timeout_secs must be at most 600` |
+| 2 minutes for a program a tool starts for itself | `szal_which`, `szal_dns_lookup`, the git tools | `git timed out after 120000ms` (`timeout`) |
+
+The code is `validation` where the table names none. Rust's szal has none of these limits: parity-notes §28.
+
+### Fixed — a call that ended its host
+- **`szal_math_eval`** recursed once for each `(`. 3,000 of them overflowed a stack of 1 MiB (SIGSEGV).
+- **`szal_flow_validate`**, and `flow_validate` for everybody else, recursed along the dependencies: a chain of
+  8,179 steps overflowed a stack of 1 MiB. The check peels the steps off now and takes no stack for them, and says
+  what it said before.
+- **A step's `condition`** recursed for each `(` and `!`, and for each `||` and `&&` too. Parentheses and `!` have
+  the limit of 256; a chain of operands is worked off in a loop, however long it is.
+- **`szal_text_replace`, `szal_text_join`, `szal_template_render`** built what they were asked for until the memory
+  ran out, and then ended the calling thread (`str_builder: alloc failed`). The length of a replaced or joined text
+  is counted first, and that of a template while it is filled in: past the limit nothing more is written.
+
+### Fixed — a call that took all the memory
+- **`szal_json_path`** of a document of 2 MB, 1,000,000 numbers in 125 arrays, answered with 252 MB and kept 1.7 GB.
+  Its answer is too long, which is known without printing it, after 0.2 s.
+- **`szal_flow_create`** made 300,000 steps from 900 KB of `{}`: 109 MB of answer, 2.1 GB kept, 11 s.
+- A refused allocation was read through, or ended the calling thread. Every tool's memory was cut off after each
+  multiple of 8 bytes (64 or 256 for a program or the net): each call ended in `out of memory` or in the answer it
+  gives otherwise.
+- The rate limiters kept the whole text of a host for good, however long. They keep 253 bytes at most, the longest
+  name there is. majra's limiter writes through a refused allocation; szal asks for the room first.
+
+### Fixed — a call that held its host up
+- **`szal_exec` did not look at `timeout_ms`.** `sleep 6` with a limit of 100 ms took 6 s and was a success. The
+  program ends at its limit now, with every process it started: its process group, and on Linux whatever descends
+  from it, also in a session of its own. The answer is an error with the code `timeout`. It has what was written until
+  then, `"exit_code": -1`, `"success": false` and `"error": "command timed out after 100ms"`. The words, the code and
+  the default of 30,000 ms are Rust's; Rust leaves the program running and its output out. On agnos too.
+- **`szal_json_diff`** compared two objects member by member. Two of 80,000 members, in opposite order, took 88 s; they
+  take 0.3 s.
+- **`szal_template_render`** looked for the end of each `{{` through the whole text: 100,000 braces took 8.4 s, and take
+  1 ms. Many placeholders over an object with many members grow with their sum.
+- **`szal_text_replace` and `szal_text_split`** looked at the whole search text at each place. 50,000 letters and one
+  more, looked for in 100,000 letters, took 6.7 s and 5.5 s, and take 2 ms.
+- **A named pipe held the file tools up for good.** `szal_file_read`, `szal_file_write`, `szal_sha256` and `szal_wc`
+  look at a path before they open it, and open regular files only. A pipe, a device or a directory is `failed to read
+  <path>` or `failed to write <path>`, and a program that waits at the other end of a pipe goes on waiting.
+- `git`, `which`, `getent`, and a `curl` that does not end by itself, were waited for without end.
+
+### Fixed — a wrong answer
+- **`szal_system_info` said `"cpus": 0` on aarch64**, where it asked with x86_64's system call number.
+
+### Changed
+- **A program without a `timeout_ms` ends after 30 seconds.** The default was always documented and never applied. Who
+  has relied on longer runs has to say how long, up to ten minutes.
+- **A program that a tool starts runs in a session of its own**, so it can be ended with what it starts. It has no
+  terminal: one that opens `/dev/tty` to ask for a password fails.
+- **`szal_git_status` and `szal_git_branch` are an error where there is no git repository**, with git's words, like
+  `szal_git_log`. They said `"clean": true` and no branches there, as Rust does. parity-notes §24.
+- `timeout_secs` 0 of `szal_http`, which is "no limit" to curl, counts as 600.
+- The error of a `szal_base64` that is given no base64 no longer has bayan's `base64: ` in its middle: it was
+  `base64 decode error: base64: …`.
+- The descriptions of the three time limits in `tools/list` name the largest value.
+- `md5` takes no memory.
+
+### Changed — tests
+- New: `szal_bounds`, `szal_tool_limits` (the limits but those of time, on both sides and on a stack of 1 MiB; the
+  slow calls; what a call keeps) and `szal_tool_refused` (refused memory, all 54 tools). Together they need less than
+  1 GB and 12 s, and CI fails when one of them is missing. The time limits are tested with the tools they belong to.
+- New: `szal_tool_answers`, the whole answer to 604 ordinary and broken calls to 48 tools, as 2.4.0 gave them (the
+  four that are meant to differ are named in it). It makes the files and the git repositories it asks about.
+- The harness that checks `flow_validate` against a cycle check of its own has a second one, the transitive closure,
+  because the first is a peel-off too.
+- Three assertions asked for what is repaired here, and changed: `szal_git_status` and `szal_git_branch` where git
+  fails, and `timeout_secs` 18446744073709551615.
+
+### Performance
+2.4.0 and 2.4.1 in turn on one machine, the best run of each.
+- Of 46 ordinary tool calls, 43 take as long as before or less, 21 of them 40% or more less: `szal_uuid` 1.3 µs (2.5),
+  `szal_flow_create` 22 µs (48), `szal_sha256` of a small file 8.6 µs (16). Three are 2 to 4% slower:
+  `szal_file_write` 73 µs (70), `szal_system_info` 30 µs (29), `szal_flow_from_json` 146 µs (143).
+- `szal_exec` of a program that ends at once takes as long as before in a new process, 0.73 ms (0.70). In a process
+  that has served many calls it was 2.7 ms, because the heap that 2.4.0 kept made each fork slower, and is
+  0.53 ms.
+- `flow_validate` of 100 steps takes 43 µs (320); a flow of 50 steps as JSON 315 µs (803). `step_to_json` is 5%
+  slower, 7.5 µs (7.1). The engine's benchmarks are within their noise. `state_all_transitions` reads 250 ns (228) and
+  is code that did not change; it moves between 214 and 262 with its place in the program.
+
+### Issues
+- Still open, and not part of this release: `szal_http` asks a private address that a name leads to, and a symlink in
+  the working directory is followed out of it (parity-notes §23, §27).
+
 ## [2.4.0] — 2026-12-24
 
 cyrius 6.7.18 → **6.7.24**, majra 2.13.0 → **2.13.1**, bote-core 3.8.15 → **3.9.0**, ai-hwaccel 2.5.6 →

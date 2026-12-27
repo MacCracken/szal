@@ -300,8 +300,10 @@ fn expr_b(e) { return load64(e + EX_B); }
 # Parser
 # ---------------------------------------------------------------------------
 
-# Parser state — a heap blob {tokens@0 (vec), pos@8}. Mirrors the Rust Parser struct.
-enum CondParserL { PARSER_SIZE = 16; PS_TOKENS = 0; PS_POS = 8; }
+# Parser state — a heap blob {tokens@0 (vec), pos@8, depth@16}. Mirrors the Rust Parser struct, which has
+# no depth: the `(` and `!` that are open at once, SZAL_MAX_NESTING of them at most, because each is a level
+# of recursion here and in _cond_eval.
+enum CondParserL { PARSER_SIZE = 24; PS_TOKENS = 0; PS_POS = 8; PS_DEPTH = 16; }
 
 # Allocate a parser over a token vec. Internal.
 fn _parser_new(tokens) {
@@ -309,7 +311,26 @@ fn _parser_new(tokens) {
     if (p == 0) { return 0; }
     store64(p + PS_TOKENS, tokens);
     store64(p + PS_POS, 0);
+    store64(p + PS_DEPTH, 0);
     return p;
+}
+
+# One level deeper: Ok(0), or Err when that is one too many. Internal.
+fn _parser_enter(p) {
+    var depth = load64(p + PS_DEPTH) + 1;
+    if (depth > SZAL_MAX_NESTING) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "expression is nested deeper than ");
+        str_builder_add_int(sb, SZAL_MAX_NESTING);
+        str_builder_add_cstr(sb, " levels");
+        return szal_err(SZAL_ERR_FLOW_INVALID, str_builder_build(sb));
+    }
+    store64(p + PS_DEPTH, depth);
+    return Ok(0);
+}
+fn _parser_leave(p) {
+    store64(p + PS_DEPTH, load64(p + PS_DEPTH) - 1);
+    return 0;
 }
 
 # Peek at the current token, or 0 if at end. Internal.
@@ -342,25 +363,47 @@ fn _parser_advance(p) {
 }
 
 # parse_or — lowest precedence. Returns Ok(Expr) or Err. Internal.
+#
+# `a || b || c` is a chain to the right, OR(a, OR(b, c)), where Rust's is one to the left: the values are the
+# same and are looked at in the same order, and _cond_eval goes along it in a loop, however long it is.
 fn _parse_or(p) {
-    var left = _parse_and(p)?;
+    var chain = _parse_and(p)?;
+    var last = 0;
     while (_parser_peek_kind(p) == TOK_OR) {
         _parser_advance(p);
         var right = _parse_and(p)?;
-        left = _expr_new(EXPR_OR, left, right);
+        if (last == 0) {
+            last = _expr_new(EXPR_OR, chain, right);
+            chain = last;
+        } else {
+            last = _expr_append(last, right);
+        }
     }
-    return Ok(left);
+    return Ok(chain);
 }
 
-# parse_and — binds tighter than OR. Returns Ok(Expr) or Err. Internal.
+# Put `right` behind the last operand of the chain that ends in `last`; returns its new end. Internal.
+fn _expr_append(last, right) {
+    var e = _expr_new(expr_kind(last), expr_b(last), right);
+    store64(last + EX_B, e);
+    return e;
+}
+
+# parse_and — binds tighter than OR; a chain as _parse_or's. Returns Ok(Expr) or Err. Internal.
 fn _parse_and(p) {
-    var left = _parse_cmp(p)?;
+    var chain = _parse_cmp(p)?;
+    var last = 0;
     while (_parser_peek_kind(p) == TOK_AND) {
         _parser_advance(p);
         var right = _parse_cmp(p)?;
-        left = _expr_new(EXPR_AND, left, right);
+        if (last == 0) {
+            last = _expr_new(EXPR_AND, chain, right);
+            chain = last;
+        } else {
+            last = _expr_append(last, right);
+        }
     }
-    return Ok(left);
+    return Ok(chain);
 }
 
 # parse_cmp — a single optional comparison between two values. Returns Ok(Expr) or Err. Internal.
@@ -405,7 +448,9 @@ fn _parse_value(p) {
     # Prefix `!` (not)
     if (_parser_peek_kind(p) == TOK_NOT) {
         _parser_advance(p);
+        _parser_enter(p)?;
         var inner = _parse_value(p)?;
+        _parser_leave(p);
         return Ok(_expr_new(EXPR_NOT, inner, 0));
     }
     var t = _parser_peek(p);
@@ -431,7 +476,9 @@ fn _parse_value(p) {
     }
     if (k == TOK_LPAREN) {
         _parser_advance(p);
+        _parser_enter(p)?;
         var e = _parse_or(p)?;
+        _parser_leave(p);
         var nxt = _parser_advance(p);
         if ((nxt != 0) && (tok_kind(nxt) == TOK_RPAREN)) {
             return Ok(e);
@@ -473,25 +520,118 @@ fn _cond_tok_name(k) {
 # '.'. Returns a JSON null value (a fresh JTAG_NULL) if any segment is missing or a segment
 # walks into a non-object. Mirrors Rust resolve_path (returns &Value::Null on miss).
 fn cond_resolve_path(path, context) {
+    var v = _cond_walk(path, context, 0);
+    if (v == 0) { return bayan_json_v_null(); }
+    return v;
+}
+
+# The value at `path` (a Str), or 0 when a segment is missing. `ix` is the state of _cond_member, or 0 to
+# look each member up from the first. Internal.
+fn _cond_walk(path, context, ix) {
     var current = context;
     var data = str_data(path);
     var len = str_len(path);
-    var seg_start = 0;
+    var from = 0;
     var i = 0;
     while (i <= len) {
         if ((i == len) || (load8(data + i) == 46)) {
-            # segment is [seg_start, i)
-            var seg = str_new(data + seg_start, i - seg_start);
-            var nxt = bayan_json_v_obj_get_by_cstr(current, str_cstr(seg));
-            if (nxt == 0) {
-                return bayan_json_v_null();
-            }
-            current = nxt;
-            seg_start = i + 1;
+            var seg[16];
+            store64(&seg, data + from);
+            store64(&seg + 8, i - from);
+            if (ix == 0) { current = _sj_get_str(current, &seg); } else { current = _cond_member(ix, current, &seg); }
+            if (current == 0) { return 0; }
+            from = i + 1;
         }
         i = i + 1;
     }
     return current;
+}
+
+# --- many lookups in one document ---
+#
+# bayan looks a member up from the first one on. A template with many placeholders over an object with many
+# members would take their product, so once that has cost COND_IX_PATIENCE steps, every member of the
+# document goes into one array, sorted by object and key, and is found there by halving. Most templates never
+# get that far, and pay nothing for it.
+#
+# State: {al@0 (Allocator), root@8 (json_v), steps@16, sorted@24 (0, or records {object@0, pair@8}), n@32}.
+enum CondIndexL {
+    COND_IX_AL = 0;
+    COND_IX_ROOT = 8;
+    COND_IX_STEPS = 16;
+    COND_IX_SORTED = 24;
+    COND_IX_N = 32;
+    COND_IX_SIZE = 40;
+    COND_IX_PATIENCE = 100000;
+}
+
+# The member of `obj` with the key `seg` (a Str), or 0. Internal.
+fn _cond_member(ix, obj, seg) {
+    var n = bayan_json_v_obj_len(obj);
+    if (n <= 16) { return _sj_get_str(obj, seg); }
+    if (load64(ix + COND_IX_SORTED) == 0) {
+        var steps = load64(ix + COND_IX_STEPS) + n;
+        store64(ix + COND_IX_STEPS, steps);
+        if (steps <= COND_IX_PATIENCE) { return _sj_get_str(obj, seg); }
+        if (_cond_index(ix) != 0) { return _sj_get_str(obj, seg); }
+    }
+    var sorted = load64(ix + COND_IX_SORTED);
+    var pair[16];
+    store64(&pair, seg);
+    var want[16];
+    store64(&want, obj);
+    store64(&want + 8, &pair);
+    var from = 0;
+    var to = load64(ix + COND_IX_N);
+    while (from < to) {
+        var mid = (from + to) / 2;
+        var r = load64(sorted + mid * 8);
+        var c = _cond_member_order(0, r, &want);
+        if (c == 0) { return load64(load64(r + 8) + 8); }
+        if (c < 0) { from = mid + 1; } else { to = mid; }
+    }
+    return 0;
+}
+
+# The order of two records: by the object's address, then by the key. Internal.
+fn _cond_member_order(ctx, x, y) {
+    if (load64(x) != load64(y)) {
+        if (load64(x) < load64(y)) { return 0 - 1; }
+        return 1;
+    }
+    return _str_order(load64(load64(x + 8)), load64(load64(y + 8)));
+}
+
+# Sort every member of the document. 0, or -1 when the memory for it is refused. Internal.
+fn _cond_index(ix) {
+    var al = load64(ix + COND_IX_AL);
+    var root = load64(ix + COND_IX_ROOT);
+    var n = _cond_collect(root, 0, 0, 0);
+    var mem = alloc_via(al, n * 32);
+    if (mem == 0) { return 0 - 1; }
+    _cond_collect(root, mem, mem + n * 16, 0);
+    _szal_sort(mem + n * 16, mem + n * 24, n, &_cond_member_order, 0);
+    store64(ix + COND_IX_SORTED, mem + n * 16);
+    store64(ix + COND_IX_N, n);
+    return 0;
+}
+
+# Write a record to `recs` and its address to `list` for each member under `v`, from number `k` on; with
+# `recs` 0, only count them. Returns the next number. No path leads into an array, so what is in one is not
+# written. Internal.
+fn _cond_collect(v, recs, list, k) {
+    var i = 0;
+    var n = bayan_json_v_obj_len(v);
+    while (i < n) {
+        if (recs != 0) {
+            store64(recs + k * 16, v);
+            store64(recs + k * 16 + 8, vec_get(load64(v + 8), i));
+            store64(list + k * 8, recs + k * 16);
+        }
+        k = _cond_collect(bayan_json_v_obj_val(v, i), recs, list, k + 1);
+        i = i + 1;
+    }
+    return k;
 }
 
 # Compare two json_v values for equality. Same-type comparisons use structural equality; numbers
@@ -648,17 +788,15 @@ fn _cond_eval(e, context) {
         if (cond_is_truthy(v) == 1) { return bayan_json_v_bool_new(0); }
         return bayan_json_v_bool_new(1);
     }
-    if (k == EXPR_AND) {
-        if (cond_is_truthy(_cond_eval(expr_a(e), context)) == 0) {
-            return bayan_json_v_bool_new(0);
+    if (k == EXPR_AND || k == EXPR_OR) {
+        # Along the chain (_parse_or): a false operand ends an AND, a true one an OR.
+        var ends = 0;
+        if (k == EXPR_OR) { ends = 1; }
+        while (expr_kind(e) == k) {
+            if (cond_is_truthy(_cond_eval(expr_a(e), context)) == ends) { return bayan_json_v_bool_new(ends); }
+            e = expr_b(e);
         }
-        return bayan_json_v_bool_new(cond_is_truthy(_cond_eval(expr_b(e), context)));
-    }
-    if (k == EXPR_OR) {
-        if (cond_is_truthy(_cond_eval(expr_a(e), context)) == 1) {
-            return bayan_json_v_bool_new(1);
-        }
-        return bayan_json_v_bool_new(cond_is_truthy(_cond_eval(expr_b(e), context)));
+        return bayan_json_v_bool_new(cond_is_truthy(_cond_eval(e, context)));
     }
     return bayan_json_v_null();
 }
@@ -795,34 +933,68 @@ fn szal_condition_cache_is_empty(cache) {
 # serialization. Literal text (including non-ASCII bytes) is copied verbatim. Mirrors Rust
 # render_template.
 fn cond_render_template(template, context) {
-    var sb = str_builder_new();
+    return _cond_render_a(default_alloc(), template, context, STEP_I64_MAX);
+}
+
+# cond_render_template through the Allocator `al`, up to `max` bytes; 0 when that is refused, or when the
+# text would be longer. A `max` below the largest i64 is for a call's memory, which is told so. Internal.
+fn _cond_render_a(al, template, context, max) {
+    var sb = str_builder_new_a(al);
+    if (sb == 0) { return 0; }
+    var ix[40];
+    store64(&ix + COND_IX_AL, al);
+    store64(&ix + COND_IX_ROOT, context);
+    store64(&ix + COND_IX_STEPS, 0);
+    store64(&ix + COND_IX_SORTED, 0);
     var bytes = str_data(template);
     var len = str_len(template);
+    var from = 0;                    # what stands from here on is not written yet
     var i = 0;
-    while (i < len) {
-        if ((i + 1 < len) && (load8(bytes + i) == 123) && (load8(bytes + i + 1) == 123)) {
-            # find closing }} starting at i+2
+    while (i + 1 < len) {
+        if ((load8(bytes + i) == 123) && (load8(bytes + i + 1) == 123)) {
             var end = _cond_find_close(bytes, i + 2, len);
-            if (end != (0 - 1)) {
-                # path is bytes[i+2 .. end], trimmed
-                var raw = str_new(bytes + i + 2, end - (i + 2));
-                var path = str_trim(raw);
-                var resolved = cond_resolve_path(path, context);
-                if (bayan_json_v_is_null(resolved) == 1) {
-                    # missing path -> empty (append nothing)
-                } elif (bayan_json_v_is_str(resolved) == 1) {
-                    str_builder_add(sb, bayan_json_v_str(resolved));
-                } else {
-                    str_builder_add(sb, bayan_json_v_build(resolved));
-                }
-                i = end + 2;
-                continue;
-            }
+            # No `}}` from here on is none for any later `{{` either: the rest is plain text.
+            if (end == (0 - 1)) { break; }
+            var raw[16];
+            store64(&raw, bytes + i + 2);
+            store64(&raw + 8, end - (i + 2));
+            var path = str_trim_a(al, &raw);
+            if (path == 0) { return 0; }
+            if (_cond_put(al, sb, bytes + from, i - from, max) != 0) { return 0; }
+            if (_cond_put_value(al, sb, _cond_walk(path, context, &ix), max) != 0) { return 0; }
+            i = end + 2;
+            from = i;
+        } else {
+            i = i + 1;
         }
-        str_builder_add_byte(sb, load8(bytes + i));
-        i = i + 1;
     }
-    return str_builder_build(sb);
+    if (_cond_put(al, sb, bytes + from, len - from, max) != 0) { return 0; }
+    return str_builder_build_a(al, sb);
+}
+
+# Write the `n` bytes at `d` to `sb`: 0, or -1 when that is refused or goes past `max` bytes. Internal.
+fn _cond_put(al, sb, d, n, max) {
+    if (load64(sb + 8) + n > max) {
+        _call_refuse(al, SZAL_CALL_ANSWER);
+        return 0 - 1;
+    }
+    var s[16];
+    store64(&s, d);
+    store64(&s + 8, n);
+    return str_builder_add_a(al, sb, &s);
+}
+
+# The value a placeholder leads to: nothing for a missing one and null, a string as it is, any other as
+# JSON. Internal.
+fn _cond_put_value(al, sb, v, max) {
+    if (v == 0) { return 0; }
+    if (bayan_json_v_is_null(v) == 1) { return 0; }
+    var s = 0;
+    if (bayan_json_v_is_str(v) == 1) { s = bayan_json_v_str(v); } else { s = bayan_json_v_build_a(al, v); }
+    if (s == 0) { return 0 - 1; }
+    var rc = _cond_put(al, sb, str_data(s), str_len(s), max);
+    if (bayan_json_v_is_str(v) == 0) { free_via(al, str_data(s)); }
+    return rc;
 }
 
 # Find the byte offset of the next "}}" at or after `from`, scanning up to `len`. Returns the

@@ -25,7 +25,14 @@ szal_register_into(dispatcher);    # 0 on success
 The tools act on the host. A file's path must stay in the working directory (but a symlink inside it is followed,
 wherever it leads, for reading and for writing: parity-notes §27), programs run without a shell and get none of the host's descriptors, and `szal_http` refuses a URL whose host is
 a loopback, link-local, private or cloud-metadata address (but a name is not looked up, so one that leads to such
-an address is asked: parity-notes §23). The bundle builds for Linux and for AGNOS (`cyrius build --agnos`).
+an address is asked: parity-notes §23).
+
+No single call ends its host, fills its memory or holds it up without end: an answer has 16 MiB at most, a call works in
+512 MiB at most and gives them back, a flow has 10,000 steps at most, and `szal_exec` ends its program at `timeout_ms`,
+30 seconds unless it is given and ten minutes at most. What is past a limit is an error of the tool.
+[`docs/guides/limits.md`](docs/guides/limits.md) has every limit with its name and its error.
+
+The bundle builds for Linux and for AGNOS (`cyrius build --agnos`).
 [hoosh](https://github.com/MacCracken/hoosh) vendors it.
 
 The engine has no bundle of its own yet
@@ -94,6 +101,7 @@ A flow can also run through a majra work queue (`engine_with_queue`), and a DAG 
 | `stream` | Stream step progress to SSE clients via a broadcast hub |
 | `bus`, `metrics` | Workflow events, and majra's metrics hooks |
 | `mcp`, `mcp_tools_*` | The MCP tools, their argument checks, rate limits and tenants |
+| `bounds` | What one tool call may take, and the memory it works in |
 
 ## Build and test
 

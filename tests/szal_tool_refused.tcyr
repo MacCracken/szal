@@ -1,0 +1,415 @@
+# szal_tool_refused.tcyr — memory that is refused in the middle of a call is an error of the tool, wherever it
+# happens: never a crash, never half an answer, and never the end of the thread the host called it on.
+#
+# Each of the 54 tools is asked again and again. Its memory ends after k bytes, for k from 0 to more than it
+# needs, and then `more` larger blocks can still be had, for 0 to 3 of them. What comes back has to be "out of
+# memory" or the answer the tool gives with all the memory it wants; and from the first k that is enough, the
+# next 64 are too. Then the last allocation of all, the answer's own, is refused.
+#
+# Through 2.4.0 a refused allocation was read through (SIGSEGV), or ended the thread ("str_builder: alloc
+# failed", "vec: alloc failed").
+#
+#   cyrius build --strict --no-deps tests/szal_tool_refused.tcyr build/test_tool_refused
+#   ./build/test_tool_refused
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/trait.cyr"
+include "lib/assert.cyr"
+include "lib/io.cyr"
+include "lib/bayan.cyr"
+include "lib/chrono.cyr"
+include "lib/sakshi.cyr"
+include "lib/log.cyr"
+include "lib/thread.cyr"
+include "lib/fs.cyr"
+include "lib/process.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "lib/sigil.cyr"
+include "lib/random.cyr"
+include "lib/math.cyr"
+include "lib/net.cyr"
+include "src/vendor/majra.cyr"
+include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
+include "src/error.cyr"
+include "src/state.cyr"
+include "src/uuid.cyr"
+include "src/md5.cyr"
+include "src/step.cyr"
+include "src/condition.cyr"
+include "src/flow.cyr"
+include "src/mcp.cyr"
+include "src/mcp_pool.cyr"
+include "src/mcp_tools_encoding.cyr"
+include "src/mcp_tools_hash.cyr"
+include "src/mcp_tools_system.cyr"
+include "src/mcp_tools_json.cyr"
+include "src/mcp_tools_template.cyr"
+include "src/mcp_tools_conversion.cyr"
+include "src/mcp_tools_math.cyr"
+include "src/mcp_tools_state.cyr"
+include "src/mcp_tools_step.cyr"
+include "src/mcp_tools_flow.cyr"
+include "src/mcp_tools_engine.cyr"
+include "src/mcp_tools_file.cyr"
+include "src/mcp_tools_process.cyr"
+include "src/mcp_tools_git.cyr"
+include "src/mcp_tools_net.cyr"
+
+# As _ans_call and _ans_plain (src/mcp.cyr) call `run`, but its memory has `k` bytes for small blocks before it
+# asks for more, and more is refused after `more` times (never, when that is below 0). An argument text of 0 is
+# a tool that takes none.
+#
+# The network tools allow so many calls to one host only, and majra's limiter does not look whether it got the
+# memory for a new one (t_limiter_refused), so with a `_host` each call finds a new limiter that knows it.
+var _host = 0;
+fn _short_call(run, args, k, more) {
+    if (_host != 0) {
+        _network_pool = szal_network_pool_new();
+        szal_pool_check_http(_network_pool, _host);
+        szal_pool_check_dns(_network_pool, _host);
+        szal_pool_check_port(_network_pool, _host);
+    }
+    var al = _call_open();
+    if (k >= 0) { store64(al + SZAL_CALL_END, al + SZAL_CALL_FIRST + k); }
+    fl_fail_after(more);
+    var r = 0;
+    if (args == 0) { r = _ans_close(al, fncall2(run, al, 0)); } else {
+        var ps = alloc_via(al, bayan_json_parse_state_size());
+        var v = bayan_json_v_parse_ctx_a(al, ps, args, strlen(args));
+        if (v == 0) { r = _ans_close(al, _ans_err_str(al, SZAL_MCP_VALIDATION, _mcp_args_reason(al, ps))); }
+        else { r = _ans_close(al, fncall2(run, al, v)); }
+    }
+    fl_fail_after(0 - 1);
+    return r;
+}
+
+# How two answers of one tool have to agree: in every byte, in their length (it makes a random id, or tells the
+# time), or in being answers at all.
+enum Agree { SAME = 0; AS_LONG = 1; AN_ANSWER = 2; }
+fn _agrees(r, normal, how) {
+    if (how == SAME) { return streq(r, normal); }
+    if (how == AS_LONG) {
+        if (strlen(r) == strlen(normal)) { return 1; }
+        return 0;
+    }
+    if (bayan_json_v_parse(str_from(r)) != 0) { return 1; }
+    return 0;
+}
+
+# Sweep the tool `run` (its name for the messages) with `args`, k going up in steps of `step` bytes.
+fn _sweep(name, run, args, how, step) {
+    assert_eq(_gaps(name, run, args, how, step), 0, name);
+    return 0;
+}
+# How often it was refused with more memory than it had been answered with.
+fn _gaps(name, run, args, how, step) {
+    var normal = _short_call(run, args, 0 - 1, 0 - 1);
+    var wrong = 0;
+    var refused = 0;
+    var gap = 0;
+    var more = 0;
+    while (more < 4) {
+        var enough = 0;
+        var k = 0;
+        while (k <= 16272 && enough <= 64) {
+            var r = _short_call(run, args, k, more);
+            if (r == 0) { wrong = wrong + 1; } elif (streq(r, _mcp_no_memory()) == 1) {
+                refused = refused + 1;
+                if (enough > 0) { gap = gap + 1; }
+            } else {
+                enough = enough + 1;
+                if (_agrees(r, normal, how) == 0) { wrong = wrong + 1; }
+            }
+            k = k + step;
+        }
+        more = more + 1;
+    }
+    assert(wrong == 0 && refused > 0, name);
+    return gap;
+}
+
+fn t_sweeps() {
+    var step = "{\"step_json\":\"{\\\"id\\\":\\\"550e8400-e29b-41d4-a716-446655440000\\\",\\\"name\\\":\\\"s\\\"," +
+        "\\\"step_type\\\":\\\"t\\\",\\\"config\\\":{\\\"a\\\":[1,2.5]}," +
+        "\\\"depends_on\\\":[\\\"550e8400-e29b-41d4-a716-446655440000\\\"],\\\"sub_steps\\\":[{},{}]}\"}";
+    var dag = "{\"flow_json\":\"{\\\"name\\\":\\\"f\\\",\\\"mode\\\":\\\"Dag\\\"," +
+        "\\\"steps\\\":[{\\\"id\\\":\\\"550e8400-e29b-41d4-a716-446655440000\\\"},{\\\"name\\\":\\\"b\\\"," +
+        "\\\"depends_on\\\":[\\\"550e8400-e29b-41d4-a716-446655440000\\\"]}]}\"," +
+        "\"step_json\":\"{\\\"name\\\":\\\"c\\\"}\"}";
+    var ring = "{\"flow_json\":\"{\\\"name\\\":\\\"f\\\",\\\"mode\\\":\\\"Dag\\\"," +
+        "\\\"steps\\\":[{\\\"id\\\":\\\"550e8400-e29b-41d4-a716-446655440000\\\"," +
+        "\\\"depends_on\\\":[\\\"550e8400-e29b-41d4-a716-446655440000\\\"]}]}\"}";
+    var tree = "{\"flow_json\":\"{\\\"mode\\\":\\\"Hierarchical\\\",\\\"steps\\\":[{\\\"name\\\":\\\"a\\\"," +
+        "\\\"sub_steps\\\":[{\\\"name\\\":\\\"b\\\"," +
+        "\\\"depends_on\\\":[\\\"550e8400-e29b-41d4-a716-446655440000\\\"]}]}]}\"}";
+    _sweep("szal_step_create", &_step_create_run, "{\"name\":\"n\",\"description\":\"d\",\"max_retries\":1," +
+      "\"depends_on\":[\"550e8400-e29b-41d4-a716-446655440000\"]}", AS_LONG, 8);
+    _sweep("szal_step_create: no UUID", &_step_create_run, "{\"name\":\"n\",\"depends_on\":[\"x\"]}", SAME, 8);
+    _sweep("szal_step_validate", &_step_validate_run, step, SAME, 8);
+    _sweep("szal_step_inspect", &_step_inspect_run, step, SAME, 8);
+    _sweep("szal_flow_create", &_flow_create_run,
+      "{\"name\":\"f\",\"mode\":\"dag\",\"steps\":[{\"name\":\"a\"}],\"timeout_ms\":5}", AS_LONG, 8);
+    _sweep("szal_flow_validate", &_flow_validate_run, dag, SAME, 8);
+    _sweep("szal_flow_validate: a cycle", &_flow_validate_run, ring, SAME, 8);
+    _sweep("szal_flow_validate: a sub-step that depends", &_flow_validate_run, tree, SAME, 8);
+    _sweep("szal_flow_from_json", &_flow_from_json_run, dag, AS_LONG, 8);
+    _sweep("szal_flow_list_modes", &_flow_list_modes_run, 0, SAME, 8);
+    _sweep("szal_flow_add_step", &_flow_add_step_run, dag, AS_LONG, 8);
+    _sweep("szal_state_check", &_state_check_run, "{\"state\":\"running\"}", SAME, 8);
+    _sweep("szal_state_check: no state", &_state_check_run, "{\"state\":\"x\"}", SAME, 8);
+    _sweep("szal_state_transition", &_state_transition_run, "{\"from\":\"running\",\"to\":\"failed\"}", SAME, 8);
+    _sweep("szal_state_lifecycle", &_state_lifecycle_run, 0, SAME, 8);
+    _sweep("szal_engine_create", &_engine_create_run, "{\"max_concurrency\":4}", SAME, 8);
+    _sweep("szal_result_inspect", &_result_inspect_run,
+      "{\"result_json\":\"{\\\"steps\\\":[{\\\"status\\\":\\\"Failed\\\"}]}\"}", SAME, 8);
+    _sweep("szal_step_status_list", &_step_status_list_run, 0, SAME, 8);
+    _sweep("szal_error_list", &_error_list_run, 0, SAME, 8);
+    _sweep("szal_server_info", &_server_info_run, 0, SAME, 8);
+    _sweep("szal_system_info", &_system_info_run, 0, AN_ANSWER, 8);
+    _sweep("szal_cwd", &_cwd_run, 0, SAME, 8);
+    _sweep("szal_env_get", &_env_get_run, "{\"name\":\"PATH\"}", SAME, 8);
+    _sweep("szal_env_get: not set", &_env_get_run, "{\"name\":\"SZAL_NOT_SET\"}", SAME, 8);
+    _sweep("szal_timestamp", &_timestamp_run, 0, AS_LONG, 8);
+    _sweep("szal_uuid", &_uuid_run, "{\"count\":20}", AS_LONG, 8);
+    _sweep("szal_uuid: one", &_uuid_run, "{}", AS_LONG, 8);
+    _sweep("szal_base64", &_base64_run, "{\"input\":\"hello\"}", SAME, 8);
+    _sweep("szal_base64: decode", &_base64_run, "{\"input\":\"aGVsbG8=\",\"operation\":\"decode\"}", SAME, 8);
+    _sweep("szal_base64: no base64", &_base64_run, "{\"input\":\"!!!\",\"operation\":\"decode\"}", SAME, 8);
+    _sweep("szal_json_path", &_json_path_run, "{\"json\":\"{\\\"a\\\":[1,{\\\"b\\\":\\\"c\\\"}]}\",\"path\":\"a.1\"}",
+      SAME, 8);
+    _sweep("szal_json_path: no such index", &_json_path_run, "{\"json\":\"[1]\",\"path\":\"7\"}", SAME, 8);
+    _sweep("szal_json_diff", &_json_diff_run, "{\"a\":\"{\\\"a\\\":1,\\\"b\\\":1,\\\"c\\\":1,\\\"d\\\":1," +
+      "\\\"e\\\":1,\\\"f\\\":1,\\\"g\\\":1,\\\"h\\\":1,\\\"i\\\":1,\\\"j\\\":1,\\\"k\\\":1,\\\"l\\\":1," +
+      "\\\"m\\\":1,\\\"n\\\":1,\\\"o\\\":1,\\\"p\\\":1,\\\"q\\\":1}\",\"b\":\"{\\\"q\\\":1,\\\"b\\\":1," +
+      "\\\"c\\\":1,\\\"d\\\":1,\\\"e\\\":1,\\\"f\\\":1,\\\"g\\\":1,\\\"h\\\":1,\\\"i\\\":1,\\\"j\\\":1," +
+      "\\\"k\\\":1,\\\"l\\\":1,\\\"m\\\":1,\\\"n\\\":1,\\\"o\\\":1,\\\"p\\\":1,\\\"a\\\":1}\"}", SAME, 8);
+    _sweep("szal_json_diff: no JSON", &_json_diff_run, "{\"a\":\"1\",\"b\":\"[\"}", SAME, 8);
+    _sweep("szal_json_validate", &_json_validate_run, "{\"json\":\"{\\\"a\\\":1}\"}", SAME, 8);
+    _sweep("szal_json_validate: no JSON", &_json_validate_run, "{\"json\":\"{\\\"a\\\":\"}", SAME, 8);
+    _sweep("szal_file_write", &_file_write_run, "{\"path\":\"szal_refused.txt\",\"content\":\"hello\"}", SAME, 8);
+    _sweep("szal_file_read", &_file_read_run, "{\"path\":\"szal_refused.txt\"}", SAME, 8);
+    _sweep("szal_file_read: outside", &_file_read_run, "{\"path\":\"../x\"}", SAME, 8);
+    _sweep("szal_dir_list", &_dir_list_run, "{\"path\":\"tests\",\"recursive\":true,\"max_entries\":12}", SAME, 8);
+    _sweep("szal_file_stat", &_file_stat_run, "{\"path\":\"szal_refused.txt\"}", AS_LONG, 8);
+    _sweep("szal_path_exists", &_path_exists_run, "{\"path\":\"src\"}", SAME, 8);
+    _sweep("szal_sha256", &_sha256_run, "{\"file\":\"szal_refused.txt\"}", SAME, 8);
+    _sweep("szal_md5", &_md5_run, "{\"input\":\"x\"}", SAME, 8);
+    _sweep("szal_random_token", &_random_token_run, "{}", AS_LONG, 8);
+    _sweep("szal_template_render", &_template_render_run,
+      "{\"template\":\"a {{x}} {{y.z}} b\",\"variables\":{\"x\":\"1\",\"y\":{\"z\":[1,2]}}}", SAME, 8);
+    _sweep("szal_wc", &_wc_run, "{\"file\":\"szal_refused.txt\"}", SAME, 8);
+    _sweep("szal_text_replace", &_text_replace_run, "{\"text\":\"ababac\",\"search\":\"abac\",\"replace\":\"zz\"}",
+      SAME, 8);
+    _sweep("szal_text_split", &_text_split_run, "{\"text\":\"a,, b, c\",\"delimiter\":\", \"}", SAME, 8);
+    _sweep("szal_text_join", &_text_join_run, "{\"parts\":[\"a\",\"b\"],\"separator\":\"-\"}", SAME, 8);
+    _sweep("szal_url_encode", &_url_encode_run, "{\"input\":\"a b\"}", SAME, 8);
+    _sweep("szal_url_encode: decode", &_url_encode_run, "{\"input\":\"a%20b\",\"operation\":\"decode\"}", SAME, 8);
+    _sweep("szal_math_eval", &_math_eval_run, "{\"expression\":\"(1+2)*3-4/5\"}", SAME, 8);
+    _sweep("szal_math_eval: two numbers", &_math_eval_run, "{\"expression\":\"1 1\"}", SAME, 8);
+    _sweep("szal_base_convert", &_base_convert_run, "{\"value\":\"0xff\",\"from_base\":16,\"to_base\":2}", SAME, 8);
+    _sweep("szal_byte_format", &_byte_format_run, "{\"bytes\":5000}", SAME, 8);
+    _sweep("szal_duration_format", &_duration_format_run, "{\"seconds\":90061}", SAME, 8);
+    _sweep("szal_pid", &_pid_run, 0, SAME, 8);
+    _sweep("arguments that are refused", &_uuid_run, "{\"count\":1,\"count\":2}", SAME, 8);
+    sys_unlink("szal_refused.txt");
+    return 0;
+}
+
+# What is looked for in a text has a table of four bytes for each of its own. For 5,001 bytes that is more than
+# the reserve for small blocks, and is refused. (Such a block has a chunk of its own, so whether it can be had
+# depends on what the smaller ones took before it, and more memory in the first chunk can be too little again.)
+fn _add_letters(sb, n) {
+    while (n > 0) { str_builder_putc(sb, 97); n = n - 1; }
+    return 0;
+}
+fn _looked_for(field) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"text\":\"");
+    _add_letters(sb, 6000);
+    str_builder_add_cstr(sb, "\",\"replace\":\"\",\"");
+    str_builder_add_cstr(sb, field);
+    str_builder_add_cstr(sb, "\":\"");
+    _add_letters(sb, 5000);
+    str_builder_add_cstr(sb, "b\"}");
+    return str_cstr(str_builder_build(sb));
+}
+fn t_sweeps_long() {
+    _gaps("szal_text_replace: 5,001 bytes", &_text_replace_run, _looked_for("search"), SAME, 256);
+    _gaps("szal_text_split: 5,001 bytes", &_text_split_run, _looked_for("delimiter"), SAME, 256);
+    _gaps("szal_math_eval: a number of 20,000 digits", &_math_eval_run, _long("{\"expression\":\"", 49, "\"}"), SAME, 512);
+    _gaps("szal_base64: 20,000 bytes", &_base64_run, _long("{\"input\":\"", 97, "\"}"), SAME, 512);
+    _gaps("szal_url_encode: 20,000 bytes", &_url_encode_run, _long("{\"input\":\"", 97, "\"}"), SAME, 512);
+    _gaps("szal_url_encode: 20,000 bytes back", &_url_encode_run,
+      _long("{\"operation\":\"decode\",\"input\":\"", 97, "\"}"), SAME, 512);
+    _gaps("szal_text_replace: 40,000 bytes for 20,000", &_text_replace_run,
+      _long("{\"search\":\"a\",\"replace\":\"bb\",\"text\":\"", 97, "\"}"), SAME, 512);
+    _gaps("szal_text_join: 20,000 bytes", &_text_join_run, _long("{\"parts\":[\"b\",\"", 97, "\"]}"), SAME, 512);
+    _gaps("szal_http: a host of 20,000 bytes", &_http_run, _long("{\"url\":\"http://10.", 97, "/\"}"), SAME, 512);
+    return 0;
+}
+
+# 20,000 times the byte `c` between two texts.
+fn _long(before, c, after) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, before);
+    var i = 0;
+    while (i < 20000) { str_builder_putc(sb, c); i = i + 1; }
+    str_builder_add_cstr(sb, after);
+    return str_cstr(str_builder_build(sb));
+}
+
+# The tools that start a program, in larger steps: each call takes a fork.
+fn t_sweeps_programs() {
+    _sweep("szal_exec", &_exec_run, "{\"command\":\"echo\",\"args\":[\"a\",\"b\"]}", SAME, 256);
+    _sweep("szal_exec: not found", &_exec_run, "{\"command\":\"szal_no_such\"}", SAME, 8);
+    _sweep("szal_exec: a cwd that is not there", &_exec_run, "{\"command\":\"true\",\"cwd\":\"szal_no_such\"}", SAME,
+      256);
+    _sweep("szal_which", &_which_run, "{\"command\":\"sh\"}", SAME, 256);
+    _sweep("szal_git_status", &_git_status_run, "{\"path\":\"/\"}", SAME, 256);
+    _sweep("szal_git_log", &_git_log_run, "{\"path\":\"/\"}", SAME, 256);
+    _sweep("szal_git_diff", &_git_diff_run, "{\"path\":\"/\",\"ref1\":\"a\",\"ref2\":\"b\"}", SAME, 256);
+    _sweep("szal_git_branch", &_git_branch_run, "{\"path\":\"/\"}", SAME, 256);
+    _sweep("szal_git_blame", &_git_blame_run, "{\"path\":\"/\",\"file\":\"x\"}", SAME, 256);
+    _host = "127.0.0.1";
+    _sweep("szal_dns_lookup", &_dns_run, "{\"hostname\":\"127.0.0.1\"}", SAME, 256);
+    _host = "127.0.0.1:1";
+    _sweep("szal_port_check", &_port_check_run, "{\"port\":1}", SAME, 64);
+    # curl refuses the port before it asks anybody.
+    _host = "szal.example";
+    _sweep("szal_http", &_http_run,
+      "{\"url\":\"http://szal.example:99999/\",\"headers\":{\"a\":\"b\"},\"body\":\"x\"}", SAME, 256);
+    _host = 0;
+    _sweep("szal_http: a private address", &_http_run, "{\"url\":\"http://127.0.0.1/\"}", SAME, 8);
+    return 0;
+}
+
+# The answer itself is refused, and so is the first block of the call: with every handler.
+fn t_answer_refused() {
+    var all = szal_all_tools();
+    var ta = test_allocator();
+    var bad = 0;
+    var i = 0;
+    while (i < vec_len(all)) {
+        var h = szal_tool_handler_of(vec_get(all, i));
+        test_allocator_fail_after(ta, 0);
+        reset_via(ta);
+        alloc_push(ta);
+        var r = fncall2(h, "{}", 0);
+        alloc_pop();
+        if (r == 0) { bad = bad + 1; } elif (streq(r, _mcp_no_memory()) == 0) {
+            bad = bad + 1;
+            assert_streq(r, _mcp_no_memory(), tool_def_name(szal_tool_def_of(vec_get(all, i))));
+        }
+        fl_fail_after(0);
+        r = fncall2(h, "{}", 0);
+        fl_fail_after(0 - 1);
+        if (r == 0) { bad = bad + 1; } elif (streq(r, _mcp_no_memory()) == 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(i, 54, "54 tools");
+    assert_eq(bad, 0, "none has an answer but this one");
+    # That answer reads as one.
+    var o = bayan_json_v_parse(str_from(_mcp_no_memory()));
+    assert(bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(o, "isError")) == 1, "it is an error");
+    var meta = bayan_json_v_obj_get_by_cstr(o, "_meta");
+    assert(str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(meta, "error_code")), "internal"), "internal");
+    assert(bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(meta, "retryable")) == 1, "and may be tried again");
+    return 0;
+}
+
+# The time as text comes from the stdlib on alloc()'s heap, and is refused by itself.
+fn t_time_refused() {
+    var ta = test_allocator();
+    test_allocator_fail_after(ta, 0);
+    alloc_push(ta);
+    var stat = fncall2(&_file_stat_handler, "{\"path\":\".\"}", 0);
+    var now = fncall2(&_timestamp_handler, "{}", 0);
+    alloc_pop();
+    assert_streq(stat, _mcp_no_memory(), "szal_file_stat");
+    assert_streq(now, _mcp_no_memory(), "szal_timestamp");
+    return 0;
+}
+
+# The builders a consumer's own tools use answer the same, and take a refused text for one.
+fn t_builders_refused() {
+    var no = str_from(_mcp_no_memory());
+    var ta = test_allocator();
+    var text = str_from("x");
+    var doc = bayan_json_v_int_new(1);
+    test_allocator_fail_after(ta, 0);
+    alloc_push(ta);
+    var a = szal_result_ok(text);
+    var b = szal_result_ok_json(doc);
+    var c = szal_result_error(text);
+    var d = szal_result_error_typed(SZAL_MCP_VALIDATION, text);
+    var e = szal_args_error("{");
+    alloc_pop();
+    assert(str_eq(a, no) == 1 && str_eq(b, no) == 1 && str_eq(c, no) == 1 && str_eq(d, no) == 1, "szal_result_*");
+    assert_streq(e, _mcp_no_memory(), "szal_args_error");
+    assert(str_eq(szal_result_ok(0), no), "a text that was refused is no text");
+    # The same when it is the call's own memory that cannot be had.
+    fl_fail_after(0);
+    b = szal_result_ok_json(doc);
+    e = szal_args_error("{");
+    fl_fail_after(0 - 1);
+    assert(str_eq(b, no), "szal_result_ok_json, which needs some");
+    assert_streq(e, _mcp_no_memory(), "and szal_args_error");
+    return 0;
+}
+
+# A key the limiter has not seen, when there is no room for it: the tool refuses the call. majra wrote through
+# the block it did not get.
+fn t_limiter_refused() {
+    fl_fail_after(0);
+    assert_eq(szal_network_pool_new(), 0, "no memory, no pool");
+    fl_fail_after(0 - 1);
+    var p = szal_net_pool();
+    var n = 0;
+    while (n < 2) {
+        fl_fail_after(n);
+        assert_eq(szal_pool_check_http(p, "never-seen.example"), 0, "refused");
+        n = n + 1;
+    }
+    fl_fail_after(0 - 1);
+    assert_eq(szal_pool_check_http(p, "never-seen.example"), 1, "allowed when there is room");
+    var al = _call_open();
+    fl_fail_after(0);
+    assert_eq(_net_rate(al, NP_HTTP, str_from("never-seen-either.example")), 0 - 1, "not known, in a tool");
+    fl_fail_after(0 - 1);
+    assert_eq(_call_why(al), SZAL_CALL_NO_MEMORY, "and that is its error");
+    _call_close(al);
+    assert_eq(szal_pool_check_http(0, "x") + szal_pool_check_dns(0, "x") + szal_pool_check_port(0, "x"), 0,
+      "no pool, no call");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("memory that ends after k bytes");
+    t_sweeps();
+    t_sweeps_long();
+    test_group("the same for what starts a program or asks the net");
+    t_sweeps_programs();
+    test_group("the answer itself");
+    t_answer_refused();
+    t_builders_refused();
+    t_time_refused();
+    t_limiter_refused();
+    var rc = assert_summary();
+    return rc;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

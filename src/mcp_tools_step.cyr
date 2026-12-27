@@ -7,155 +7,130 @@
 #
 # Usage: include AFTER src/uuid.cyr + src/step.cyr + src/mcp.cyr (+ lib/bayan, lib/str, lib/vec).
 
-fn _stp_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
+# --- the steps in a document ---
+#
+# A step is a record of 128 bytes with two vecs, and printed it is 400, so a document of `{},{},…`, three
+# bytes for each, costs far more than its length. The step and flow tools therefore take
+# SZAL_MAX_FLOW_STEPS steps at most, counted with the sub-steps before any is built.
+
+# The steps in the array `arr`, sub-steps included; the count stops when it is past `max`.
+fn _steps_count(arr, max) {
+    var n = bayan_json_v_arr_len(arr);
+    var count = n;
+    var i = 0;
+    while (i < n && count <= max) {
+        var subs = _sj_get(bayan_json_v_arr_get(arr, i), "sub_steps");
+        if (bayan_json_v_is_arr(subs) == 1) { count = count + _steps_count(subs, max - count); }
+        i = i + 1;
+    }
+    return count;
+}
+
+# 0 when the array under the key `key` of the document `o` holds no more steps than allowed, else the
+# validation error to answer.
+fn _steps_refusal(o, key) {
+    if (_steps_count(_sj_get(o, key), SZAL_MAX_FLOW_STEPS) <= SZAL_MAX_FLOW_STEPS) { return 0; }
+    return _ans_too_many_steps();
+}
+fn _ans_too_many_steps() { return _mcp_limit("more than ", SZAL_MAX_FLOW_STEPS, " steps, sub-steps included"); }
+
+# Read the step JSON under `field` of the arguments `o` into out@0 and return 0; otherwise 0 is there, and
+# the answer is returned. `bad` is what it says to text that is no JSON.
+fn _step_arg(al, o, field, bad, out) {
+    store64(out, 0);
+    var jv = _sj_get(o, field);
+    if (bayan_json_v_is_str(jv) == 0) { return _ans_missing(al, field); }
+    var v = _szal_json_parse_a(al, bayan_json_v_str(jv));
+    if (v == 0) { return _ans_err(al, SZAL_MCP_VALIDATION, bad); }
+    var refusal = _steps_refusal(v, "sub_steps");
+    if (refusal != 0) { return refusal; }
+    store64(out, _step_from_v_a(al, v));
+    return 0;
 }
 
 # szal_step_create: build a StepDef from optional fields. Mirrors StepCreate::call (step_tools.rs 34-89).
-fn _step_create_handler(args, claims) {
-    var o = _stp_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var nv = bayan_json_v_obj_get_by_cstr(o, "name");
-    if (bayan_json_v_is_str(nv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: name"));
-        return str_data(e);
-    }
-    var step = step_new(bayan_json_v_str(nv));
+fn _step_create_handler(args, claims) { return _ans_call(args, &_step_create_run); }
+fn _step_create_run(al, o) {
+    var nv = _sj_get(o, "name");
+    if (bayan_json_v_is_str(nv) == 0) { return _ans_missing(al, "name"); }
+    var step = _step_new_a(al, bayan_json_v_str(nv));
+    if (step == 0) { return 0; }
 
-    var dv = bayan_json_v_obj_get_by_cstr(o, "description");
+    var dv = _sj_get(o, "description");
     if (bayan_json_v_is_str(dv) == 1) { store64(step + SD_DESCRIPTION, bayan_json_v_str(dv)); }
 
-    var tv = bayan_json_v_obj_get_by_cstr(o, "timeout_ms");
-    if (_szal_json_is_u64(tv) == 1) { step = step_with_timeout(step, _szal_json_int(tv)); }
+    var tv = _sj_get(o, "timeout_ms");
+    if (_szal_json_is_u64(tv) == 1) { step_with_timeout(step, _szal_json_int(tv)); }
 
-    var rv = bayan_json_v_obj_get_by_cstr(o, "max_retries");
+    var rv = _sj_get(o, "max_retries");
     if (_szal_json_is_u64(rv) == 1) {
         var delay = 1000;
-        var ddv = bayan_json_v_obj_get_by_cstr(o, "retry_delay_ms");
+        var ddv = _sj_get(o, "retry_delay_ms");
         if (_szal_json_is_u64(ddv) == 1) { delay = _szal_json_int(ddv); }
-        step = step_with_retries(step, _szal_json_u32(rv), delay);
+        step_with_retries(step, _szal_json_u32(rv), delay);
     }
 
-    var bv = bayan_json_v_obj_get_by_cstr(o, "rollbackable");
+    var bv = _sj_get(o, "rollbackable");
     if (bayan_json_v_is_bool(bv) == 1) {
-        if (bayan_json_v_bool(bv) == 1) { step = step_with_rollback(step); }
+        if (bayan_json_v_bool(bv) == 1) { step_with_rollback(step); }
     }
 
-    var deps = bayan_json_v_obj_get_by_cstr(o, "depends_on");
-    if (bayan_json_v_is_arr(deps) == 1) {
-        var n = bayan_json_v_arr_len(deps);
-        var i = 0;
-        while (i < n) {
-            var dep = bayan_json_v_arr_get(deps, i);
-            if (bayan_json_v_is_str(dep) == 1) {
-                var idc = str_cstr(bayan_json_v_str(dep));
-                var hi, lo = uuid_parse(idc);
-                if (hi == (0 - 1)) {
-                    var ib = str_builder_new();
-                    str_builder_add_cstr(ib, "invalid UUID: ");
-                    str_builder_add(ib, bayan_json_v_str(dep));
-                    var ie = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(ib));
-                    return str_data(ie);
-                }
-                step = step_depends_on_add(step, hi, lo);
-            }
-            i = i + 1;
+    var deps = _sj_get(o, "depends_on");
+    var n = bayan_json_v_arr_len(deps);
+    var i = 0;
+    while (i < n) {
+        var dep = bayan_json_v_arr_get(deps, i);
+        if (bayan_json_v_is_str(dep) == 1) {
+            var id = bayan_json_v_str(dep);
+            var hi, lo = _uuid_parse_str(id);
+            if (hi == (0 - 1)) { return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid UUID: ", id, ""); }
+            if (_step_dep_a(al, step, hi, lo) != 0) { return 0; }
         }
+        i = i + 1;
     }
-
-    var sj = step_to_json(step);
-    var jv = bayan_json_v_parse(sj);
-    var r = szal_result_ok_json(jv);
-    return str_data(r);
+    return _ans_json(al, _step_to_v_a(al, step));
 }
 
 # szal_step_validate: parse a StepDef JSON and flag empty name / zero timeout. Mirrors StepValidate::call
 # (step_tools.rs 107-145).
-fn _step_validate_handler(args, claims) {
-    var o = _stp_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var jv = bayan_json_v_obj_get_by_cstr(o, "step_json");
-    if (bayan_json_v_is_str(jv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: step_json"));
-        return str_data(e);
-    }
-    var step = step_from_json(bayan_json_v_str(jv));
-    if (step == 0) {
-        var ej = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("invalid JSON"));
-        return str_data(ej);
-    }
+fn _step_validate_handler(args, claims) { return _ans_call(args, &_step_validate_run); }
+fn _step_validate_run(al, o) {
+    var step = 0;
+    var why = _step_arg(al, o, "step_json", "invalid JSON", &step);
+    if (step == 0) { return why; }
 
-    var name_empty = 0;
-    if (str_len(step_name(step)) == 0) { name_empty = 1; }
-    var timeout_zero = 0;
-    if (step_timeout_ms(step) == 0) { timeout_zero = 1; }
-
-    if (name_empty == 0 && timeout_zero == 0) {
-        var vb = str_builder_new();
-        str_builder_add_cstr(vb, "valid: step '");
-        str_builder_add(vb, step_name(step));
-        str_builder_add_cstr(vb, "' (id=");
-        var idc = uuid_to_cstr(step_id_hi(step), step_id_lo(step));
-        var ids = str_from(idc);
-        str_builder_add(vb, ids);
-        str_builder_add_cstr(vb, ")");
-        var rok = szal_result_ok(str_builder_build(vb));
-        return str_data(rok);
+    if (str_len(step_name(step)) == 0) {
+        if (step_timeout_ms(step) == 0) {
+            return _ans_err(al, SZAL_MCP_VALIDATION, "issues: name is empty, timeout_ms is zero");
+        }
+        return _ans_err(al, SZAL_MCP_VALIDATION, "issues: name is empty");
     }
+    if (step_timeout_ms(step) == 0) { return _ans_err(al, SZAL_MCP_VALIDATION, "issues: timeout_ms is zero"); }
 
-    var ib = str_builder_new();
-    str_builder_add_cstr(ib, "issues: ");
-    var first = 1;
-    if (name_empty == 1) { str_builder_add_cstr(ib, "name is empty"); first = 0; }
-    if (timeout_zero == 1) {
-        if (first == 0) { str_builder_add_cstr(ib, ", "); }
-        str_builder_add_cstr(ib, "timeout_ms is zero");
-    }
-    var er = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(ib));
-    return str_data(er);
+    var id = _uuid_to_str_a(al, step_id_hi(step), step_id_lo(step));
+    var tail = _text3_a(al, "' (id=", id, ")");
+    if (tail == 0) { return 0; }
+    return _ans_ok(al, _text3_a(al, "valid: step '", step_name(step), str_data(tail)));
 }
 
 # szal_step_inspect: structured config of a StepDef. Mirrors StepInspect::call (step_tools.rs 163-198).
-fn _step_inspect_handler(args, claims) {
-    var o = _stp_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var jv = bayan_json_v_obj_get_by_cstr(o, "step_json");
-    if (bayan_json_v_is_str(jv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: step_json"));
-        return str_data(e);
-    }
-    var step = step_from_json(bayan_json_v_str(jv));
-    if (step == 0) {
-        var ej = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("invalid JSON"));
-        return str_data(ej);
-    }
+fn _step_inspect_handler(args, claims) { return _ans_call(args, &_step_inspect_run); }
+fn _step_inspect_run(al, o) {
+    var step = 0;
+    var why = _step_arg(al, o, "step_json", "invalid JSON", &step);
+    if (step == 0) { return why; }
 
-    var info = bayan_json_v_obj_new();
-    var idc = uuid_to_cstr(step_id_hi(step), step_id_lo(step));
-    var ids = str_from(idc);
-    bayan_json_v_obj_set(info, str_from("id"), bayan_json_v_str_new(ids));
-    bayan_json_v_obj_set(info, str_from("name"), bayan_json_v_str_new(step_name(step)));
-    bayan_json_v_obj_set(info, str_from("description"), bayan_json_v_str_new(step_description(step)));
-    bayan_json_v_obj_set(info, str_from("timeout_ms"), bayan_json_v_int_new(step_timeout_ms(step)));
-    bayan_json_v_obj_set(info, str_from("max_retries"), bayan_json_v_int_new(step_max_retries(step)));
-    bayan_json_v_obj_set(info, str_from("retry_delay_ms"), bayan_json_v_int_new(step_retry_delay_ms(step)));
-    bayan_json_v_obj_set(info, str_from("rollbackable"), bayan_json_v_bool_new(step_rollbackable(step)));
-    bayan_json_v_obj_set(info, str_from("dependency_count"), bayan_json_v_int_new(step_depends_on_len(step)));
-
-    var arr = bayan_json_v_arr_new();
-    var n = step_depends_on_len(step);
-    var i = 0;
-    while (i < n) {
-        var dc = uuid_to_cstr(step_depends_on_hi(step, i), step_depends_on_lo(step, i));
-        var ds = str_from(dc);
-        bayan_json_v_arr_push(arr, bayan_json_v_str_new(ds));
-        i = i + 1;
-    }
-    bayan_json_v_obj_set(info, str_from("depends_on"), arr);
-
-    var r = szal_result_ok_json(info);
-    return str_data(r);
+    var info = _sj_obj(al);
+    _sj_set(al, info, "id", _sj_str(al, _uuid_to_str_a(al, step_id_hi(step), step_id_lo(step))));
+    _sj_set(al, info, "name", _sj_str(al, step_name(step)));
+    _sj_set(al, info, "description", _sj_str(al, step_description(step)));
+    _sj_set(al, info, "timeout_ms", _sj_int(al, step_timeout_ms(step)));
+    _sj_set(al, info, "max_retries", _sj_int(al, step_max_retries(step)));
+    _sj_set(al, info, "retry_delay_ms", _sj_int(al, step_retry_delay_ms(step)));
+    _sj_set(al, info, "rollbackable", _sj_bool(al, step_rollbackable(step)));
+    _sj_set(al, info, "dependency_count", _sj_int(al, step_depends_on_len(step)));
+    _sj_set(al, info, "depends_on", _step_deps_v_a(al, step));
+    return _ans_json(al, info);
 }
 
 # --- schema property builders ---

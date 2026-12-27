@@ -15,37 +15,29 @@
 #   UTF-8 further on go unnoticed. (§21)
 # - file_stat `modified` is second-precision UTC iso8601 (§14), without Rust's fraction and offset.
 #
-# Usage: include AFTER src/mcp.cyr + lib/fs.cyr (dir_list/path_join) + lib/io.cyr (file_*) + lib/chrono.
+# Usage: include AFTER src/mcp.cyr + lib/fs.cyr (dir_list_into) + lib/io.cyr (file_*) + lib/chrono.
 
 enum FileTools {
     DEFAULT_MAX_READ_BYTES = 1048576;
     MAX_DIR_ENTRIES = 10000;
     DEFAULT_DIR_ENTRIES = 500;
     MAX_DIR_DEPTH = 20;
-    STAT_BUF_SIZE = 144;
+    FS_NAME_ROOM = 256;         # a file's name, 255 bytes at most, and its NUL
+    STAT_BUF_SIZE = 256;
 }
 
-fn _file_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
-# Stat `path_c` (a cstr): the target's stat record, or 0 on error. nofollow=1 describes a symlink
-# itself (lstat), 0 what it points to (stat). Read it with _fs_mode / _fs_size / _fs_mtime.
-fn _fs_stat(path_c, nofollow) {
-    var sb = alloc(STAT_BUF_SIZE);
+# Stat `path_c` (a cstr) into `sb` (STAT_BUF_SIZE bytes): 0, or a negative number. nofollow=1 describes a
+# symlink itself (lstat), 0 what it points to (stat). Read it with _fs_mode / _fs_size / _fs_mtime.
+fn _fs_stat(path_c, nofollow, sb) {
     #ifdef CYRIUS_TARGET_AGNOS
-    var rc = 0;
-    if (nofollow == 1) { rc = sys_lstat(path_c, strlen(path_c), sb); }
-    else { rc = sys_stat(path_c, strlen(path_c), sb); }
+    if (nofollow == 1) { return sys_lstat(path_c, strlen(path_c), sb); }
+    return sys_stat(path_c, strlen(path_c), sb);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     var flags = 0;
     if (nofollow == 1) { flags = 256; }    # AT_SYMLINK_NOFOLLOW
-    var rc = sys_fstatat(AT_FDCWD, path_c, sb, flags);
+    return sys_fstatat(AT_FDCWD, path_c, sb, flags);
     #endif
-    if (rc < 0) { return 0; }
-    return sb;
 }
 
 # Low 16 bits of st_mode (file type + permission bits; agnos keeps the same bits). The offsets are the
@@ -66,16 +58,20 @@ fn _fs_kind(mode) {
     return "file";
 }
 
-# Validate `path` (a Str); returns the normalized path Str on success, or writes a PermissionDenied
-# result cstr to *out_err and returns 0.
-fn _fs_validate(path, out_err) {
-    var vr_t, vr_v = szal_validate_path(path);
-    if (is_err_result(vr_t) == 1) {
-        var e = szal_result_error_typed(SZAL_MCP_PERMISSION_DENIED, err_code_of(vr_t, vr_v));
-        store64(out_err, str_data(e));
-        return 0;
-    }
-    return result_unwrap(vr_t, vr_v);
+# Validate the path under `path` of the arguments `o` into out@0, normalized (a Str whose text ends in a
+# NUL), and return 0; otherwise 0 is there, and the answer is returned. `def` is the path when none is given,
+# or 0 when there has to be one.
+fn _fs_path_arg(al, o, def, out) {
+    store64(out, 0);
+    var pv = _sj_get(o, "path");
+    var path = 0;
+    if (bayan_json_v_is_str(pv) == 1) { path = bayan_json_v_str(pv); } elif (def == 0) {
+        return _ans_missing(al, "path");
+    } else { path = str_from_a(al, def); }
+    var vr_t, vr_v = _mcp_validate_a(al, path);
+    if (is_err_result(vr_t) == 1) { return _ans_err_str(al, SZAL_MCP_PERMISSION_DENIED, err_code_of(vr_t, vr_v)); }
+    store64(out, result_unwrap(vr_t, vr_v));
+    return 0;
 }
 
 # Where to cut the first `n` bytes of `buf` (at < n) so that no UTF-8 character is split: `at`, or up to
@@ -90,269 +86,210 @@ fn _fs_char_cut(buf, at, n) {
 
 # szal_file_read: read up to max_bytes of a validated path, cut before a character that does not fit.
 # A file that is not UTF-8 is an error. Mirrors FileRead::call (file_tools.rs 37-79).
-fn _file_read_handler(args, claims) {
-    var o = _file_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var pv = bayan_json_v_obj_get_by_cstr(o, "path");
-    if (bayan_json_v_is_str(pv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: path"));
-        return str_data(e);
-    }
-    var errc = alloc(8);
-    store64(errc, 0);
-    var vpath = _fs_validate(bayan_json_v_str(pv), errc);
-    if (vpath == 0) { return load64(errc); }
-
+fn _file_read_handler(args, claims) { return _ans_call(args, &_file_read_run); }
+fn _file_read_run(al, o) {
+    var vpath = 0;
+    var why = _fs_path_arg(al, o, 0, &vpath);
+    if (vpath == 0) { return why; }
     var max_bytes = DEFAULT_MAX_READ_BYTES;
-    var mbv = bayan_json_v_obj_get_by_cstr(o, "max_bytes");
+    var mbv = _sj_get(o, "max_bytes");
     if (_szal_json_is_u64(mbv) == 1) { max_bytes = _szal_json_int(mbv); }
 
     # The file's size bounds the buffer, so max_bytes may say "no limit". /proc gives 0 as the size of a
     # file that has text in it.
-    var pc = str_cstr(vpath);
     var size = 0;
-    var sb = _fs_stat(pc, 0);
-    if (sb != 0) { size = _fs_size(sb); }
+    var fd = _mcp_open(str_data(vpath), O_RDONLY, &size);
+    if (fd < 0) { return _ans_err3(al, SZAL_MCP_IO_ERROR, "failed to read ", vpath, ""); }
     if (size == 0) { size = DEFAULT_MAX_READ_BYTES; }
     if (max_bytes > size) { max_bytes = size; }
+    if (max_bytes > SZAL_MAX_ANSWER) {
+        file_close(fd);
+        return _call_refuse(al, SZAL_CALL_ANSWER);
+    }
 
     # More than asked for, to tell a file that ends there from one that is cut there, and enough more to
     # see the whole of a character that stands across the cut.
-    var buf = alloc(max_bytes + 4);
-    var n = file_read_all(pc, buf, max_bytes + 4);
+    var buf = alloc_via(al, max_bytes + 4);
+    var n = 0 - 1;
+    if (buf != 0) { n = _mcp_read_full(fd, buf, max_bytes + 4); }
+    file_close(fd);
+    if (n < 0) { return _ans_err3(al, SZAL_MCP_IO_ERROR, "failed to read ", vpath, ""); }
     if (n > max_bytes) { n = _fs_char_cut(buf, max_bytes, n); }
-    var content = str_new(buf, n);
-    var text = 0;
-    if (n >= 0) { text = _szal_utf8_ok(content); }
-    if (text == 0) {
-        var eb = str_builder_new();
-        str_builder_add_cstr(eb, "failed to read ");
-        str_builder_add(eb, vpath);
-        if (n >= 0) { str_builder_add_cstr(eb, ": it is not UTF-8 text"); }
-        var er = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(eb));
-        return str_data(er);
+    if (_szal_utf8_bad(buf, 0, n) != n) {
+        return _ans_err3(al, SZAL_MCP_IO_ERROR, "failed to read ", vpath, ": it is not UTF-8 text");
     }
-    var r = szal_result_ok(content);
-    return str_data(r);
+    return _ans_ok(al, str_new_a(al, buf, n));
 }
 
 # szal_file_write: write/append content to a validated path. Mirrors FileWrite::call (file_tools.rs 99-154).
-fn _file_write_handler(args, claims) {
-    var o = _file_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var pv = bayan_json_v_obj_get_by_cstr(o, "path");
-    if (bayan_json_v_is_str(pv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: path"));
-        return str_data(e);
-    }
-    var errc = alloc(8);
-    store64(errc, 0);
-    var vpath = _fs_validate(bayan_json_v_str(pv), errc);
-    if (vpath == 0) { return load64(errc); }
-
-    var cv = bayan_json_v_obj_get_by_cstr(o, "content");
-    if (bayan_json_v_is_str(cv) == 0) {
-        var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: content"));
-        return str_data(e2);
-    }
+fn _file_write_handler(args, claims) { return _ans_call(args, &_file_write_run); }
+fn _file_write_run(al, o) {
+    var vpath = 0;
+    var why = _fs_path_arg(al, o, 0, &vpath);
+    if (vpath == 0) { return why; }
+    var cv = _sj_get(o, "content");
+    if (bayan_json_v_is_str(cv) == 0) { return _ans_missing(al, "content"); }
     var content = bayan_json_v_str(cv);
     var clen = str_len(content);
-    var cdata = str_data(content);
-    var pc = str_cstr(vpath);
 
-    var append = 0;
-    var av = bayan_json_v_obj_get_by_cstr(o, "append");
-    if (bayan_json_v_is_bool(av) == 1) { append = bayan_json_v_bool(av); }
-
-    var rc = 0;
-    if (append == 1) {
-        var fd = file_open(pc, O_WRONLY | O_CREAT | O_APPEND, 0x1A4);
-        if (fd < 0) { rc = fd; } else {
-            rc = file_write(fd, cdata, clen);
-            file_close(fd);
-        }
-    } else {
-        rc = file_write_all(pc, cdata, clen);
+    var flags = O_WRONLY | O_CREAT | O_TRUNC;
+    var av = _sj_get(o, "append");
+    if (bayan_json_v_is_bool(av) == 1) {
+        if (bayan_json_v_bool(av) == 1) { flags = O_WRONLY | O_CREAT | O_APPEND; }
     }
-    if (rc < 0) {
-        var eb = str_builder_new();
-        str_builder_add_cstr(eb, "failed to write ");
-        str_builder_add(eb, vpath);
-        var er = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(eb));
-        return str_data(er);
-    }
-
-    var wb = str_builder_new();
-    str_builder_add_cstr(wb, "wrote ");
-    str_builder_add_int(wb, clen);
-    str_builder_add_cstr(wb, " bytes to ");
-    str_builder_add(wb, vpath);
-    var r = szal_result_ok(str_builder_build(wb));
-    return str_data(r);
-}
-
-# One dir entry json: {name, path, type, [size if file]}. `dir_path` is the parent Str.
-fn _szal_fs_entry(dir_path, name) {
-    var full = path_join(dir_path, name);
-    var sb = _fs_stat(str_cstr(full), 1);
-    var kind = "file";
-    var is_file = 0;
     var size = 0;
-    if (sb != 0) {
-        var mode = _fs_mode(sb);
-        kind = _fs_kind(mode);
-        if ((mode & 0xF000) == 0x8000) { is_file = 1; size = _fs_size(sb); }
+    var fd = _mcp_open(str_data(vpath), flags, &size);
+    var done = 0;
+    while (fd >= 0 && done < clen) {
+        var w = file_write(fd, str_data(content) + done, clen - done);
+        if (w <= 0) {
+            file_close(fd);
+            fd = 0 - 1;
+        }
+        done = done + w;
     }
-    var info = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(info, str_from("name"), bayan_json_v_str_new(name));
-    bayan_json_v_obj_set(info, str_from("path"), bayan_json_v_str_new(full));
-    bayan_json_v_obj_set(info, str_from("type"), bayan_json_v_str_new(str_from(kind)));
-    if (is_file == 1) {
-        bayan_json_v_obj_set(info, str_from("size"), bayan_json_v_int_new(size));
-    }
-    return info;
+    if (fd < 0) { return _ans_err3(al, SZAL_MCP_IO_ERROR, "failed to write ", vpath, ""); }
+    file_close(fd);
+
+    var sb = str_builder_new_a(al);
+    if (sb == 0) { return 0; }
+    str_builder_add_cstr_a(al, sb, "wrote ");
+    str_builder_add_int_a(al, sb, clen);
+    str_builder_add_cstr_a(al, sb, " bytes to ");
+    str_builder_add_a(al, sb, vpath);
+    return _ans_ok(al, str_builder_build_a(al, sb));
 }
 
-# Recursively collect directory entries into `entries` (bounded by max + MAX_DIR_DEPTH). Returns 0, or
-# a negative number when `dir_path` itself could not be read; a subdirectory that cannot be read is
+# `dir` + "/" + the `n` bytes at `name`, a Str whose text ends in a NUL; 0 when refused. One `/` stands
+# between them, also when `dir` ends in one.
+fn _fs_join(al, dir, name, n) {
+    var dn = str_len(dir);
+    var p = alloc_via(al, dn + n + 2);
+    if (p == 0) { return 0; }
+    memcpy(p, str_data(dir), dn);
+    if (dn > 0 && load8(p + dn - 1) != 47) {
+        store8(p + dn, 47);
+        dn = dn + 1;
+    }
+    memcpy(p + dn, name, n);
+    store8(p + dn + n, 0);
+    return str_new_a(al, p, dn + n);
+}
+
+# Collect the entries of `dir_path` into the array `entries`, each {name, path, type, [size if a file]},
+# and below it when `recursive`, up to `max` of them in all and MAX_DIR_DEPTH levels. Returns 0, or a
+# negative number when `dir_path` itself could not be read; a subdirectory that cannot be read is
 # passed over. Mirrors collect_dir (file_tools.rs 208-257).
-fn _fs_collect_dir(dir_path, recursive, max, entries, depth) {
+#
+# Of a directory no more names are read than entries are still wanted, however many it has.
+fn _fs_collect_dir(al, dir_path, recursive, max, entries, depth) {
     if (depth > MAX_DIR_DEPTH) { return 0; }
-    var names = vec_new();
-    var rc = dir_list_checked(dir_path, names);
-    var n = vec_len(names);
+    var want = max - bayan_json_v_arr_len(entries);
+    # Their room goes back before the end of the call: every level of the walk has its own.
+    var names = fl_alloc(want * (FS_NAME_ROOM + 8) + 4096);
+    if (names == 0) { return _call_refuse(al, SZAL_CALL_NO_MEMORY); }
+    var offs = names + want * FS_NAME_ROOM;
+    var n = dir_list_into(dir_path, offs + want * 8, 4096, names, want * FS_NAME_ROOM, offs, want);
+    var rc = 0;
+    if (n == 0 - 4) { n = want; }            # there are more, and `want` of them have been read
+    if (n < 0) { rc = n; }
     var i = 0;
-    while (i < n) {
-        if (vec_len(entries) >= max) { return rc; }
-        var name = vec_get(names, i);
+    while (i < n && bayan_json_v_arr_len(entries) < max && _call_why(al) == SZAL_CALL_FINE) {
+        var name = names + load64(offs + i * 8);
         i = i + 1;
-        var full = path_join(dir_path, name);
-        var sb = _fs_stat(str_cstr(full), 1);
-        var is_dir = 0;
-        if (sb != 0) {
-            if ((_fs_mode(sb) & 0xF000) == 0x4000) { is_dir = 1; }
-        }
-        vec_push(entries, _szal_fs_entry(dir_path, name));
-        if (recursive == 1 && is_dir == 1 && vec_len(entries) < max) {
-            _fs_collect_dir(full, 1, max, entries, depth + 1);
+        var full = _fs_join(al, dir_path, name, strlen(name));
+        if (full != 0) {
+            var sb[STAT_BUF_SIZE];
+            var mode = 0;
+            if (_fs_stat(str_data(full), 1, &sb) >= 0) { mode = _fs_mode(&sb); }
+            var info = _sj_obj(al);
+            var own = str_new_a(al, str_data(full) + str_len(full) - strlen(name), strlen(name));
+            _sj_set(al, info, "name", _sj_str(al, own));
+            _sj_set(al, info, "path", _sj_str(al, full));
+            _sj_set(al, info, "type", _sj_cstr(al, _fs_kind(mode)));
+            if ((mode & 0xF000) == 0x8000) { _sj_set(al, info, "size", _sj_int(al, _fs_size(&sb))); }
+            _sj_push(al, entries, info);
+            if (recursive == 1 && (mode & 0xF000) == 0x4000 && bayan_json_v_arr_len(entries) < max) {
+                _fs_collect_dir(al, full, 1, max, entries, depth + 1);
+            }
         }
     }
+    fl_free(names);
     return rc;
 }
 
 # szal_dir_list: list a validated directory (optionally recursive). Mirrors DirList::call (file_tools.rs 174-205).
-fn _dir_list_handler(args, claims) {
-    var o = _file_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var path = str_from(".");
-    var pv = bayan_json_v_obj_get_by_cstr(o, "path");
-    if (bayan_json_v_is_str(pv) == 1) { path = bayan_json_v_str(pv); }
-
-    var errc = alloc(8);
-    store64(errc, 0);
-    var vpath = _fs_validate(path, errc);
-    if (vpath == 0) { return load64(errc); }
+fn _dir_list_handler(args, claims) { return _ans_call(args, &_dir_list_run); }
+fn _dir_list_run(al, o) {
+    var vpath = 0;
+    var why = _fs_path_arg(al, o, ".", &vpath);
+    if (vpath == 0) { return why; }
 
     var recursive = 0;
-    var rv = bayan_json_v_obj_get_by_cstr(o, "recursive");
+    var rv = _sj_get(o, "recursive");
     if (bayan_json_v_is_bool(rv) == 1) { recursive = bayan_json_v_bool(rv); }
 
     var max = DEFAULT_DIR_ENTRIES;
-    var mv = bayan_json_v_obj_get_by_cstr(o, "max_entries");
+    var mv = _sj_get(o, "max_entries");
     if (_szal_json_is_u64(mv) == 1) { max = _szal_json_int(mv); }
     if (max > MAX_DIR_ENTRIES) { max = MAX_DIR_ENTRIES; }
 
-    var entries = vec_new();
-    if (_fs_collect_dir(vpath, recursive, max, entries, 0) < 0) {
-        var eb = str_builder_new();
-        str_builder_add_cstr(eb, "failed to list ");
-        str_builder_add(eb, vpath);
-        var er = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(eb));
-        return str_data(er);
+    var entries = _sj_arr(al);
+    if (_fs_collect_dir(al, vpath, recursive, max, entries, 0) < 0) {
+        return _ans_err3(al, SZAL_MCP_IO_ERROR, "failed to list ", vpath, "");
     }
-
-    var arr = bayan_json_v_arr_new();
-    var n = vec_len(entries);
-    var i = 0;
-    while (i < n) {
-        bayan_json_v_arr_push(arr, vec_get(entries, i));
-        i = i + 1;
-    }
-    var r = szal_result_ok_json(arr);
-    return str_data(r);
+    return _ans_json(al, entries);
 }
 
 # szal_file_stat: metadata of a validated path. Mirrors FileStat::call (file_tools.rs 272-320).
-fn _file_stat_handler(args, claims) {
-    var o = _file_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var pv = bayan_json_v_obj_get_by_cstr(o, "path");
-    if (bayan_json_v_is_str(pv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: path"));
-        return str_data(e);
+fn _file_stat_handler(args, claims) { return _ans_call(args, &_file_stat_run); }
+fn _file_stat_run(al, o) {
+    var vpath = 0;
+    var why = _fs_path_arg(al, o, 0, &vpath);
+    if (vpath == 0) { return why; }
+    var sb[STAT_BUF_SIZE];
+    if (_fs_stat(str_data(vpath), 1, &sb) < 0) {
+        return _ans_err3(al, SZAL_MCP_IO_ERROR, "failed to stat ", vpath, "");
     }
-    var errc = alloc(8);
-    store64(errc, 0);
-    var vpath = _fs_validate(bayan_json_v_str(pv), errc);
-    if (vpath == 0) { return load64(errc); }
-
-    var sb = _fs_stat(str_cstr(vpath), 1);
-    if (sb == 0) {
-        var eb = str_builder_new();
-        str_builder_add_cstr(eb, "failed to stat ");
-        str_builder_add(eb, vpath);
-        var er = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(eb));
-        return str_data(er);
-    }
-    var mode = _fs_mode(sb);
+    var mode = _fs_mode(&sb);
     var readonly = 0;
     if ((mode & 0x92) == 0) { readonly = 1; }
-    var modc = iso8601(_fs_mtime(sb));
-    var mods = str_from(modc);
+    var modified = iso8601(_fs_mtime(&sb));
+    if (modified == 0) { return 0; }
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("path"), bayan_json_v_str_new(vpath));
-    bayan_json_v_obj_set(out, str_from("type"), bayan_json_v_str_new(str_from(_fs_kind(mode))));
-    bayan_json_v_obj_set(out, str_from("size"), bayan_json_v_int_new(_fs_size(sb)));
-    bayan_json_v_obj_set(out, str_from("readonly"), bayan_json_v_bool_new(readonly));
-    bayan_json_v_obj_set(out, str_from("modified"), bayan_json_v_str_new(mods));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "path", _sj_str(al, vpath));
+    _sj_set(al, out, "type", _sj_cstr(al, _fs_kind(mode)));
+    _sj_set(al, out, "size", _sj_int(al, _fs_size(&sb)));
+    _sj_set(al, out, "readonly", _sj_bool(al, readonly));
+    _sj_set(al, out, "modified", _sj_cstr(al, modified));
+    return _ans_json(al, out);
 }
 
 # szal_path_exists: existence + file/dir of a validated path (follows symlinks). Mirrors PathExists::call
 # (file_tools.rs 336-365).
-fn _path_exists_handler(args, claims) {
-    var o = _file_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var pv = bayan_json_v_obj_get_by_cstr(o, "path");
-    if (bayan_json_v_is_str(pv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: path"));
-        return str_data(e);
-    }
-    var errc = alloc(8);
-    store64(errc, 0);
-    var vpath = _fs_validate(bayan_json_v_str(pv), errc);
-    if (vpath == 0) { return load64(errc); }
-
-    var sb = _fs_stat(str_cstr(vpath), 0);
+fn _path_exists_handler(args, claims) { return _ans_call(args, &_path_exists_run); }
+fn _path_exists_run(al, o) {
+    var vpath = 0;
+    var why = _fs_path_arg(al, o, 0, &vpath);
+    if (vpath == 0) { return why; }
+    var sb[STAT_BUF_SIZE];
     var exists = 0;
     var is_file = 0;
     var is_dir = 0;
-    if (sb != 0) {
+    if (_fs_stat(str_data(vpath), 0, &sb) >= 0) {
         exists = 1;
-        var fmt = _fs_mode(sb) & 0xF000;
+        var fmt = _fs_mode(&sb) & 0xF000;
         if (fmt == 0x8000) { is_file = 1; }
         if (fmt == 0x4000) { is_dir = 1; }
     }
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("path"), bayan_json_v_str_new(vpath));
-    bayan_json_v_obj_set(out, str_from("exists"), bayan_json_v_bool_new(exists));
-    bayan_json_v_obj_set(out, str_from("is_file"), bayan_json_v_bool_new(is_file));
-    bayan_json_v_obj_set(out, str_from("is_dir"), bayan_json_v_bool_new(is_dir));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "path", _sj_str(al, vpath));
+    _sj_set(al, out, "exists", _sj_bool(al, exists));
+    _sj_set(al, out, "is_file", _sj_bool(al, is_file));
+    _sj_set(al, out, "is_dir", _sj_bool(al, is_dir));
+    return _ans_json(al, out);
 }
 
 # --- schema property builders ---

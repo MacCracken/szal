@@ -25,6 +25,7 @@ output = "build/szal"
 [lib.mcp]
 modules = [
     "src/mcp_bundle.cyr",
+    "src/bounds.cyr",
     "src/json.cyr",
     "src/error.cyr",
     "src/state.cyr",
@@ -65,7 +66,7 @@ stdlib = ["string", "fmt", "alloc", "freelist", "vec", "str", "syscalls", "io", 
 # would make `cyrius deps` recurse into each dep's own git sub-deps (lib/ bloat + last-definition-
 # wins symbol collisions).
 #
-# Pins at 2.4.0 — all three pin cyrius 6.7.24, szal's pin, vendored byte-for-byte from the tag:
+# Pins since 2.4.0 — all three pin cyrius 6.7.24, szal's pin, vendored byte-for-byte from the tag:
 #   majra       2.13.1  dist/majra.cyr        -> scripts/sync-majra.sh
 #   bote-core   3.9.0   dist/bote-core.cyr    -> scripts/sync-bote.sh       (needs cyrius >= 6.7.21)
 #   ai-hwaccel  2.5.7   dist/ai-hwaccel.cyr   -> scripts/sync-ai-hwaccel.sh

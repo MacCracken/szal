@@ -1,0 +1,314 @@
+# bounds.cyr — what one tool call may take: the limits, the memory it works in, and a sort and a search
+# whose time does not grow with the square of the input.
+#
+# A host serves the tools in its own process and mostly on a heap that never gives memory back
+# (lib/alloc.cyr), so one call must not end it, fill it or hold it up without end. That is why a tool's
+# handler works in a memory of its own (_call_open), and only its answer stays:
+#
+#   - everything a handler allocates comes from that memory, through the `_a` form of a function, and goes
+#     back when the call ends;
+#   - it is counted: past SZAL_MAX_CALL_MEMORY, or when the kernel refuses more, the call is REFUSED. The
+#     memory remembers that (_call_why), so a handler need not look at each small allocation, only at the
+#     large ones and in its loops: no answer is made after it, and _ans_close in src/mcp.cyr gives the
+#     error. For what is still on the way to the end there is a reserve (SZAL_CALL_RESERVE).
+#
+# Usage: src/json.cyr includes this file.
+# Requires: lib/str.cyr (Str, builder), lib/vec.cyr, lib/alloc.cyr (Allocator), lib/freelist.cyr,
+#   lib/fnptr.cyr.
+
+# The limits, all of them, each with what a caller is told (docs/guides/limits.md). Rust's szal has none
+# of these (parity-notes §28); limits it has too stay with their tool (MAX_UUID_COUNT, MAX_DIR_ENTRIES, ..).
+enum SzalLimits {
+    SZAL_MAX_ANSWER = 16777216;         # bytes of a tool's answer, the JSON text it returns
+    SZAL_MAX_CALL_MEMORY = 536870912;   # bytes a call may work in
+    SZAL_MAX_NESTING = 256;             # open parentheses in a formula; `(` and `!` in a condition
+    SZAL_MAX_FLOW_STEPS = 10000;        # steps in the JSON a step or flow tool is given, sub-steps included
+    SZAL_MAX_TIMEOUT_MS = 600000;       # timeout_ms of szal_exec and szal_port_check, 10 minutes
+    SZAL_MAX_TIMEOUT_SECS = 600;        # timeout_secs of szal_http, the same 10 minutes
+    SZAL_HELPER_TIMEOUT_MS = 120000;    # a program that a tool starts for itself: git, which, getent
+}
+
+# Why a call was refused.
+enum SzalCallWhy {
+    SZAL_CALL_FINE = 0;
+    SZAL_CALL_NO_MEMORY = 1;    # an allocation was refused
+    SZAL_CALL_MEMORY = 2;       # past SZAL_MAX_CALL_MEMORY
+    SZAL_CALL_ANSWER = 3;       # the answer would be past SZAL_MAX_ANSWER
+}
+
+# A call's memory: one block of SZAL_CALL_BLOCK bytes that begins with the five words of an Allocator
+# (lib/alloc.cyr), so that its address is one. Then the words below, the first bytes to hand out, and
+# the reserve. More comes from the freelist, in chunks {next@0, prev@8, bytes@16, data@24}; a request
+# above SZAL_CALL_BIG has a chunk to itself, which goes back at once when it is freed.
+enum SzalCallL {
+    SZAL_CALL_NEXT = 40;        # the next free byte of the chunk in use
+    SZAL_CALL_END = 48;         # its end
+    SZAL_CALL_CHUNKS = 56;      # the shared chunks taken so far
+    SZAL_CALL_BIGS = 64;        # the chunks of one request each
+    SZAL_CALL_TAKEN = 72;       # bytes in both
+    SZAL_CALL_GRAIN = 80;       # the size of the next shared chunk
+    SZAL_CALL_WHY = 88;         # SzalCallWhy
+    SZAL_CALL_SPARE = 96;       # the next free byte of the reserve, which ends with the block
+    SZAL_CALL_FIRST = 104;
+    SZAL_CALL_HEAD = 24;        # a chunk's header
+    SZAL_CALL_BLOCK = 32752;    # a mapping of 32 KiB in the freelist, with its own 16 bytes
+    SZAL_CALL_RESERVE = 16384;
+    SZAL_CALL_BIG = 16384;
+    SZAL_CALL_GRAIN_MIN = 65536;
+    SZAL_CALL_GRAIN_MAX = 1048576;
+}
+
+# Open the memory of one call: an Allocator, or 0 when there is none to be had. _call_close gives it back.
+fn _call_open() {
+    var al = fl_alloc(SZAL_CALL_BLOCK);
+    if (al == 0) { return 0; }
+    store64(al, &_call_alloc);
+    store64(al + 8, &_call_realloc);
+    store64(al + 16, &_call_free);
+    store64(al + 24, &_call_reset);
+    store64(al + 32, al);
+    store64(al + SZAL_CALL_NEXT, al + SZAL_CALL_FIRST);
+    store64(al + SZAL_CALL_END, al + SZAL_CALL_BLOCK - SZAL_CALL_RESERVE);
+    store64(al + SZAL_CALL_CHUNKS, 0);
+    store64(al + SZAL_CALL_BIGS, 0);
+    store64(al + SZAL_CALL_TAKEN, 0);
+    store64(al + SZAL_CALL_GRAIN, SZAL_CALL_GRAIN_MIN);
+    store64(al + SZAL_CALL_WHY, SZAL_CALL_FINE);
+    store64(al + SZAL_CALL_SPARE, al + SZAL_CALL_BLOCK - SZAL_CALL_RESERVE);
+    return al;
+}
+
+# Give back everything the call took. Nothing it allocated may be read any more.
+fn _call_close(al) {
+    _call_drop(load64(al + SZAL_CALL_CHUNKS));
+    _call_drop(load64(al + SZAL_CALL_BIGS));
+    fl_free(al);
+    return 0;
+}
+fn _call_drop(chunk) {
+    while (chunk != 0) {
+        var next = load64(chunk);
+        fl_free(chunk);
+        chunk = next;
+    }
+    return 0;
+}
+
+# Why the call was refused (SzalCallWhy), or 0 while it was not.
+fn _call_why(al) { return load64(al + SZAL_CALL_WHY); }
+
+# Refuse the call for `why`; the first reason stays. Returns 0, for a handler to return.
+fn _call_refuse(al, why) {
+    if (load64(al + SZAL_CALL_WHY) == SZAL_CALL_FINE) { store64(al + SZAL_CALL_WHY, why); }
+    return 0;
+}
+
+# The Allocator's four functions; `al` is their state.
+fn _call_alloc(al, size) {
+    if (size <= 0) { return 0; }
+    if (size > SZAL_MAX_CALL_MEMORY) { return _call_refuse(al, SZAL_CALL_MEMORY); }
+    size = (size + 7) & (0 - 8);
+    var p = load64(al + SZAL_CALL_NEXT);
+    if (size <= load64(al + SZAL_CALL_END) - p) {
+        store64(al + SZAL_CALL_NEXT, p + size);
+        return p;
+    }
+    if (_call_why(al) == SZAL_CALL_FINE) {
+        p = _call_grow(al, size);
+        if (p != 0) { return p; }
+    }
+    # Refused, now or before: a small request is served from the reserve, so that the handler gets to its
+    # end without a check behind every one.
+    p = load64(al + SZAL_CALL_SPARE);
+    if (size > al + SZAL_CALL_BLOCK - p) { return 0; }
+    store64(al + SZAL_CALL_SPARE, p + size);
+    return p;
+}
+
+# A chunk for `size` bytes, and those bytes, or 0 with the call refused.
+fn _call_grow(al, size) {
+    var list = al + SZAL_CALL_BIGS;
+    var bytes = size + SZAL_CALL_HEAD;
+    var grain = load64(al + SZAL_CALL_GRAIN);
+    if (size <= SZAL_CALL_BIG) {
+        list = al + SZAL_CALL_CHUNKS;
+        bytes = grain;
+    }
+    var taken = load64(al + SZAL_CALL_TAKEN) + bytes;
+    if (taken > SZAL_MAX_CALL_MEMORY) { return _call_refuse(al, SZAL_CALL_MEMORY); }
+    var chunk = fl_alloc(bytes);
+    if (chunk == 0) { return _call_refuse(al, SZAL_CALL_NO_MEMORY); }
+    var next = load64(list);
+    store64(chunk, next);
+    store64(chunk + 8, 0);
+    store64(chunk + 16, bytes);
+    if (next != 0) { store64(next + 8, chunk); }
+    store64(list, chunk);
+    store64(al + SZAL_CALL_TAKEN, taken);
+    if (size <= SZAL_CALL_BIG) {
+        store64(al + SZAL_CALL_NEXT, chunk + SZAL_CALL_HEAD + size);
+        store64(al + SZAL_CALL_END, chunk + bytes);
+        if (grain < SZAL_CALL_GRAIN_MAX) { store64(al + SZAL_CALL_GRAIN, grain * 2); }
+    }
+    return chunk + SZAL_CALL_HEAD;
+}
+
+# Only a block with a chunk to itself goes back before the call ends: the buffer a builder or a vec has
+# outgrown, mostly the newest one. The look stops after a few, so that freeing never costs a walk.
+fn _call_free(al, p) {
+    var chunk = load64(al + SZAL_CALL_BIGS);
+    var tries = 8;
+    while (chunk != 0 && tries > 0) {
+        var next = load64(chunk);
+        if (chunk + SZAL_CALL_HEAD == p) {
+            var prev = load64(chunk + 8);
+            if (prev == 0) { store64(al + SZAL_CALL_BIGS, next); } else { store64(prev, next); }
+            if (next != 0) { store64(next + 8, prev); }
+            store64(al + SZAL_CALL_TAKEN, load64(al + SZAL_CALL_TAKEN) - load64(chunk + 16));
+            fl_free(chunk);
+            return 0;
+        }
+        chunk = next;
+        tries = tries - 1;
+    }
+    return 0;
+}
+
+fn _call_realloc(al, old, old_size, new_size) {
+    var p = _call_alloc(al, new_size);
+    if (p == 0) { return 0; }
+    var n = old_size;
+    if (new_size < n) { n = new_size; }
+    if (old != 0) { memcpy(p, old, n); }
+    _call_free(al, old);
+    return p;
+}
+
+fn _call_reset(al) { return 0; }
+
+# --- small texts, through any Allocator ---
+
+# The Str `s` as a C string, or "" when that is refused (a call's memory remembers it).
+fn _cstr_a(al, s) {
+    var n = str_len(s);
+    var p = alloc_via(al, n + 1);
+    if (p == 0) { return ""; }
+    memcpy(p, str_data(s), n);
+    store8(p + n, 0);
+    return p;
+}
+
+# The Str `s` between the C strings `before` and `after`, or 0 when refused.
+fn _text3_a(al, before, s, after) {
+    var b = strlen(before);
+    var n = str_len(s);
+    var e = strlen(after);
+    var p = alloc_via(al, b + n + e + 1);
+    if (p == 0) { return 0; }
+    memcpy(p, before, b);
+    memcpy(p + b, str_data(s), n);
+    memcpy(p + b + n, after, e);
+    store8(p + b + n + e, 0);
+    return str_new_a(al, p, b + n + e);
+}
+
+# --- a stable sort, n log n whatever the input is ---
+
+# Sort the `n` words at `a` with fncall3(cmp, ctx, x, y), which answers below 0, 0 or above 0 as x comes
+# before y, is its equal, or comes after it. Equals keep their order. `tmp` is room for `n` words.
+# (lib/vec.cyr's vec_sort_by hands its compare function no context and is not stable.)
+fn _szal_sort(a, tmp, n, cmp, ctx) {
+    var from = a;
+    var to = tmp;
+    var run = 1;
+    while (run < n) {
+        var lo = 0;
+        while (lo < n) {
+            var mid = lo + run;
+            if (mid > n) { mid = n; }
+            var hi = mid + run;
+            if (hi > n) { hi = n; }
+            var i = lo;
+            var j = mid;
+            var k = lo;
+            while (k < hi) {
+                var left = 0;
+                if (j >= hi) { left = 1; } elif (i < mid) {
+                    if (fncall3(cmp, ctx, load64(from + i * 8), load64(from + j * 8)) <= 0) { left = 1; }
+                }
+                if (left == 1) {
+                    store64(to + k * 8, load64(from + i * 8));
+                    i = i + 1;
+                } else {
+                    store64(to + k * 8, load64(from + j * 8));
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            lo = hi;
+        }
+        var t = from;
+        from = to;
+        to = t;
+        run = run * 2;
+    }
+    if (from != a) { memcpy(a, from, n * 8); }
+    return 0;
+}
+
+# The bytes of the Strs `x` and `y` compared: below 0, 0 or above 0. A text comes before one it begins.
+fn _str_order(x, y) {
+    var dx = str_data(x);
+    var dy = str_data(y);
+    var nx = str_len(x);
+    var ny = str_len(y);
+    var n = nx;
+    if (ny < n) { n = ny; }
+    var i = 0;
+    while (i + 8 <= n && load64(dx + i) == load64(dy + i)) { i = i + 8; }
+    while (i < n) {
+        var d = load8(dx + i) - load8(dy + i);
+        if (d != 0) { return d; }
+        i = i + 1;
+    }
+    return nx - ny;
+}
+
+# --- a search whose time grows with text and needle, not with their product (Knuth, Morris, Pratt) ---
+
+# The table of _find for the `nn` bytes at `nd` (nn > 0), or 0 when refused: for each prefix of the needle
+# the longest shorter one that ends it as well, as a u32.
+fn _find_table_a(al, nd, nn) {
+    var t = alloc_via(al, nn * 4);
+    if (t == 0) { return 0; }
+    store32(t, 0);
+    var k = 0;
+    var i = 1;
+    while (i < nn) {
+        var c = load8(nd + i);
+        while (k > 0 && load8(nd + k) != c) { k = load32(t + k * 4 - 4) & 0xFFFFFFFF; }
+        if (load8(nd + k) == c) { k = k + 1; }
+        store32(t + i * 4, k);
+        i = i + 1;
+    }
+    return t;
+}
+
+# Where the `nn` bytes at `nd` begin in d[from .. n), or -1. `t` is their table.
+fn _find(d, from, n, nd, nn, t) {
+    var k = 0;
+    var i = from;
+    var first = load8(nd);
+    while (i < n) {
+        var c = load8(d + i);
+        if (k == 0 && c != first) {
+            i = i + 1;
+        } else {
+            while (k > 0 && load8(nd + k) != c) { k = load32(t + k * 4 - 4) & 0xFFFFFFFF; }
+            if (load8(nd + k) == c) { k = k + 1; }
+            i = i + 1;
+            if (k == nn) { return i - nn; }
+        }
+    }
+    return 0 - 1;
+}

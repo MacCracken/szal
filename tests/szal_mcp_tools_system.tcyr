@@ -20,6 +20,7 @@ include "lib/result.cyr"
 include "lib/fnptr.cyr"
 include "lib/assert.cyr"
 include "lib/io.cyr"
+include "lib/process.cyr"
 include "lib/bayan.cyr"
 include "lib/chrono.cyr"
 include "lib/sakshi.cyr"
@@ -54,12 +55,60 @@ fn t_system_info() {
     return 0;
 }
 
+# What it says is what the machine says: the name in /etc/hostname, the processors this process may run on, and a
+# time since the boot between two others. nproc is not asked: a newer one counts a CPU quota too.
+fn _member(text, key) { return bayan_json_v_obj_get_by_cstr(bayan_json_v_parse(text), key); }
+fn _uptime() {
+    var buf[128];
+    var n = file_read_all("/proc/uptime", &buf, 127);
+    store8(&buf + n, 0);
+    var i = 0;
+    while (load8(&buf + i) != 32) { i = i + 1; }
+    return bayan_json_v_float(bayan_json_v_parse(str_new(&buf, i)));
+}
+fn t_system_values() {
+    var before = _uptime();
+    var text = _result_text(_call(&_system_info_handler, "{}"));
+    var after = _uptime();
+    var up = bayan_json_v_float(_member(text, "uptime_secs"));
+    assert(f64_lt(up, before) == 0 && f64_lt(after, up) == 0, "uptime_secs");
+
+    var buf[256];
+    var n = file_read_all("/etc/hostname", &buf, 256);
+    var name = str_from("unknown");
+    if (n > 0) { name = str_trim(str_new(&buf, n)); }
+    assert_streq(str_cstr(bayan_json_v_str(_member(text, "hostname"))), str_cstr(name), "hostname");
+
+    var a = vec_new();
+    vec_push(a, "/bin/sh");
+    vec_push(a, "-c");
+    vec_push(a, "awk '/^Cpus_allowed_list/ { n = split($2, a, \",\"); for (i = 1; i <= n; i++) { m = split(a[i], b, \"-\"); s += (m == 2) ? b[2] - b[1] + 1 : 1 } print s }' /proc/self/status");
+    n = exec_capture(a, &buf, 255);
+    assert(n > 0, "the kernel says how many processors there are");
+    store8(&buf + n, 0);
+    assert_eq(bayan_json_v_int(_member(text, "cpus")), atoi(&buf), "cpus");
+    return 0;
+}
+
 # --- szal_cwd ---
 
 # Cwd succeeds. (system_tools.rs 161-165)
 fn t_cwd() {
     var r = _call(&_cwd_handler, "{}");
     assert(str_contains(r, str_from("\"isError\":false")), "cwd ok");
+    return 0;
+}
+
+# In a directory that is gone there is none.
+fn t_cwd_gone() {
+    var home = str_cstr(str_from(_mcp_getcwd()));
+    assert_eq(xmkdir("szal_system_gone", 493), 0, "a directory");
+    assert_eq(sys_chdir("szal_system_gone"), 0, "to work in");
+    assert_eq(sys_rmdir("../szal_system_gone"), 0, "is removed");
+    var r = _call(&_cwd_handler, "{}");
+    assert(str_eq_cstr(_result_text(r), "failed to get current directory"), "that is an error");
+    assert(str_contains(r, str_from("\"error_code\":\"io_error\"")), "an io_error");
+    assert_eq(sys_chdir(home), 0, "back");
     return 0;
 }
 
@@ -78,6 +127,59 @@ fn t_env_get_missing() {
     assert(str_contains(r, str_from("\"isError\":true")), "missing var -> error");
     assert(str_contains(r, str_from("environment variable not set")), "not-set message");
     assert(str_contains(r, str_from("\"error_code\":\"not_found\"")), "typed as not_found");
+    return 0;
+}
+
+# The value of `name` (a Str) as szal_env_get has it, or 0 when it says that there is none.
+fn _env_of(name) {
+    var o = bayan_json_v_obj_new();
+    bayan_json_v_obj_set(o, str_from("name"), bayan_json_v_str_new(name));
+    var args = str_cstr(bayan_json_v_build(o));
+    var r = _call(&_env_get_handler, args);
+    if (str_contains(r, str_from("\"error_code\":\"not_found\"")) == 1) { return 0; }
+    return _result_text(r);
+}
+
+# 1 when szal_env_get answers what the stdlib's getenv does.
+fn _env_same(name) {
+    var want = getenv(str_cstr(name));
+    var got = _env_of(name);
+    if (want == 0 || got == 0) { return want == got; }
+    return str_eq(got, _szal_utf8_lossy(str_from(want)));
+}
+
+# Every variable there is has the value the stdlib gives it. A name that is only the beginning of another, or
+# goes on behind it, is another name.
+fn t_env_get_names() {
+    var len = 0;
+    var env = env_block(&len);
+    var n = 0;
+    var bad = 0;
+    var i = 0;
+    while (i < len) {
+        var e = strlen(env + i);
+        var k = 0;
+        while (k < e && load8(env + i + k) != 61) { k = k + 1; }
+        # A name that is not UTF-8 cannot be asked for.
+        if (k > 1 && k < e && _szal_utf8_ok(str_new(env + i, k)) == 1) {
+            var name = str_substr(str_new(env + i, k), 0, k);
+            var more = str_builder_new();
+            str_builder_add(more, name);
+            str_builder_add_cstr(more, "_");
+            n = n + 1;
+            if (_env_same(name) != 1) { bad = bad + 1; }
+            if (_env_same(str_builder_build(more)) != 1) { bad = bad + 1; }
+            if (load8(env + i) < 0x80 && load8(env + i + k - 1) < 0x80) {
+                if (_env_same(str_substr(name, 0, k - 1)) != 1) { bad = bad + 1; }
+                if (_env_same(str_substr(name, 1, k)) != 1) { bad = bad + 1; }
+            }
+        }
+        i = i + e + 1;
+    }
+    assert(n > 0, "there are variables");
+    assert_eq(bad, 0, "each has its own value, and no part of its name has one");
+    assert_eq(_env_of(str_from("PAT")), 0, "PATH is not PAT");
+    assert_eq(_env_of(str_from("")), 0, "and there is none without a name");
     return 0;
 }
 
@@ -119,13 +221,16 @@ fn main() {
 
     test_group("szal_system_info");
     t_system_info();
+    t_system_values();
 
     test_group("szal_cwd");
     t_cwd();
+    t_cwd_gone();
 
     test_group("szal_env_get");
     t_env_get_exists();
     t_env_get_missing();
+    t_env_get_names();
     t_env_get_no_name();
 
     test_group("szal_timestamp");

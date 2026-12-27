@@ -96,6 +96,16 @@ fn t_global_pool() {
     return 0;
 }
 
+# Asking whether there is room for a new key takes nothing.
+fn t_room() {
+    fl_poison_enable();
+    var before = fl_live_count();
+    assert_eq(_szal_ratelimit_room("never-seen.example"), 1, "there is room");
+    assert_eq(fl_live_count(), before, "and it is free again");
+    fl_poison_disable();
+    return 0;
+}
+
 # Tokens refill over time: 10 req/s = 1 per 100ms, so 150ms restores at least one. (pool.rs 138-153)
 fn t_refill() {
     var p = szal_network_pool_new();
@@ -269,6 +279,7 @@ fn main() {
     t_port_burst();
     t_separate_hosts();
     t_global_pool();
+    t_room();
     t_refill();
 
     test_group("tenant registry");

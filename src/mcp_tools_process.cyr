@@ -6,14 +6,19 @@
 # the exact Rust guard. `cwd` (if given) is routed through validate_path. Arguments with a NUL byte
 # are refused (_mcp_args_nul). Do NOT introduce a shell or accept path-form command names.
 #
-# Process model (Linux): PATH is resolved manually (getenv("PATH") + access(X_OK)); the child runs
-# with a minimal envp ["PATH=…"], /dev/null as its stdin, no other descriptor of the host's, no blocked
-# signal and SIGPIPE at its default (_proc_child, 2.4.0); stdout + stderr are captured via pipes, read
+# Process model (Linux): PATH is resolved manually (env_block + access(X_OK)); the child runs in a session
+# of its own, with a minimal envp ["PATH=…"], /dev/null as its stdin, no other descriptor of the host's, no
+# blocked signal and SIGPIPE at its default (_proc_child, 2.4.0); stdout + stderr are captured via pipes, read
 # side by side; the exit code comes from waitpid, and is -1 when a signal ended the program. A child
 # that could not be started — its working directory cannot be entered, the kernel refuses the file —
 # says so on a third pipe, and the tool reports that instead of an exit code. In a host that ignores or
 # handles SIGCHLD, where somebody else may reap the child, a process between the two waits for the
 # program and passes its end on (_proc_child_watch).
+#
+# Time: every run has a deadline, and every wait of the host's for a program ends there (_proc_posix). The
+# program is then killed together with what it started: its process group, and whatever descends from it in
+# /proc, a session of its own or not (_proc_end). What has already left the tree, a daemon whose parent is
+# gone, is out of reach.
 #
 # Process model (agnos, `CYRIUS_TARGET_AGNOS`; 2.3.3): agnos has no execve, dup2 or access, and a
 # one-argument waitpid. PATH is resolved the same way, with a stat in place of access(X_OK) and
@@ -21,18 +26,19 @@
 # The child is started from disk with a real argv (spawn_path#43, SPAWN_F_ARGV + SPAWN_F_CLEANFD),
 # argv[0] being the full path the kernel opens; its fd 1 and 2 go to two pipes (exec_redirect#62);
 # both pipes are read without blocking, in turn, until each reaches EOF, and only then is the child
-# reaped (WAIT_BLOCK) — reading one pipe to EOF first would deadlock on a child that fills the other
-# (an agnos pipe holds 4080 B). Its fd 0 is a pipe nobody can write to, so it reads EOF there and does
-# not take the host's keyboard. A child inherits its creator's working directory, so szal enters `cwd`
-# for the spawn and goes back (_proc_run_agnos). The directory and the redirect arms are per-process
-# state, which is safe because agnos threads run serially (THREADS_CONCURRENT = 0). parity-notes §26.
+# reaped (_proc_wait, no later than the deadline) — reading one pipe to EOF first would deadlock on a
+# child that fills the other (an agnos pipe holds 4080 B). Its fd 0 is a pipe nobody can write to, so it
+# reads EOF there and does not take the host's keyboard. A child inherits its creator's working directory,
+# so szal enters `cwd` for the spawn and goes back (_proc_run_agnos). The directory and the redirect arms
+# are per-process state, which is safe because agnos threads run serially (THREADS_CONCURRENT = 0).
+# parity-notes §26.
 #
 # PARITY NOTES:
-# - timeout_ms is accepted but NOT enforced — the command runs to completion. Observably identical for
-#   fast commands; the Timeout error branch is unreachable. (§22)
+# - a command that runs out of time answers with what it has written so far, beside Rust's words. (§22)
 # - stdout and stderr are kept up to 64 KiB each; a stream that reaches that is closed. (§22)
 #
-# Usage: include AFTER src/mcp.cyr + lib/io.cyr (getenv) + lib/syscalls.cyr (sys_fork/pipe/execve/…
+# Usage: include AFTER src/mcp.cyr + lib/io.cyr (env_block, getenv) + lib/chrono.cyr (clock_now_ns, sleep_ms)
+#   + lib/syscalls.cyr (sys_fork/pipe/execve/…
 # on Linux; sys_spawn_argv / sys_exec_redirect / sys_waitpid_block / sys_read_nb on agnos).
 
 enum ProcessTools {
@@ -55,11 +61,19 @@ enum SzalProcSys {
     SZAL_PROC_SA_NOCLDWAIT = 2;
     SZAL_PROC_SYS_CLOSE_RANGE = 436;
     SZAL_PROC_FD_CEILING = 1048576;    # the kernel's default fs.nr_open
+    SZAL_PROC_KILL_MS = 2000;          # how long a killed program is waited for
+    SZAL_PROC_STOP_MS = 500;           # how long its processes are waited for to stop, all together
 }
 
-fn _proc_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
+# How long a program may take that a tool starts for itself. The suites shorten it.
+var _proc_helper_ms = SZAL_HELPER_TIMEOUT_MS;
+
+# How a run went: ran@24 of its result (_proc_run).
+enum SzalProcRan {
+    SZAL_PROC_NOT_FOUND = 0;
+    SZAL_PROC_RAN = 1;
+    SZAL_PROC_NOT_STARTED = 2;
+    SZAL_PROC_LATE = 3;
 }
 
 # 1 if `cmd` (a Str) contains `/` or `..` (a path form, rejected). Mirrors process_tools.rs 48.
@@ -95,9 +109,9 @@ fn _proc_runnable(path_c) {
 }
 
 # Try "<dir>/<cmd>"; return a NUL-terminated full-path cstr if it is executable (access X_OK), else 0.
-fn _proc_try(dir_ptr, dir_len, cmd) {
-    var clen = strlen(cmd);
-    var buf = alloc(dir_len + 1 + clen + 1);
+fn _proc_try(al, dir_ptr, dir_len, cmd, clen) {
+    var buf = alloc_via(al, dir_len + 1 + clen + 1);
+    if (buf == 0) { return 0; }
     memcpy(buf, dir_ptr, dir_len);
     store8(buf + dir_len, 47);
     memcpy(buf + dir_len + 1, cmd, clen);
@@ -106,21 +120,42 @@ fn _proc_try(dir_ptr, dir_len, cmd) {
     return 0;
 }
 
+# This process's `PATH=<value>` (a cstr), or 0 when it is unset. On Linux it is read where it stands;
+# getenv would copy it to alloc()'s heap for good.
+fn _proc_path_entry() {
+    var len = 0;
+    var env = env_block(&len);
+    if (env == 0) { return 0; }
+    var i = 0;
+    while (i < len) {
+        if (memeq(env + i, "PATH=", 5) == 1) { return env + i; }
+        i = i + strlen(env + i) + 1;
+    }
+    return 0;
+}
+
 # The program search path: $PATH, or 0 when it is unset. On agnos an unset PATH reads as "/bin":
 # its default environment holds only HOME and PWD, and its shell (agnsh) runs a bare name as
 # /bin/<name>.
 fn _proc_search_path() {
-    var pe = getenv("PATH");
     #ifdef CYRIUS_TARGET_AGNOS
+    var pe = getenv("PATH");
     if (pe == 0) { pe = "/bin"; }
-    #endif
     return pe;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var entry = _proc_path_entry();
+    if (entry == 0) { return 0; }
+    return entry + 5;
+    #endif
 }
 
-# Resolve `cmd` (cstr) against $PATH; return the full executable cstr or 0 (not found).
-fn _proc_path_lookup(cmd) {
+# Resolve `cmd` (cstr) against $PATH; return the full executable cstr or 0 (not found). A name longer
+# than a file's can be is none.
+fn _proc_path_lookup(al, cmd) {
+    var clen = strlen(cmd);
     var pe = _proc_search_path();
-    if (pe == 0) { return 0; }
+    if (pe == 0 || clen > 255) { return 0; }
     var i = 0;
     var start = 0;
     var go = 1;
@@ -129,7 +164,7 @@ fn _proc_path_lookup(cmd) {
         if (c == 58 || c == 0) {
             var seg_len = i - start;
             if (seg_len > 0) {
-                var full = _proc_try(pe + start, seg_len, cmd);
+                var full = _proc_try(al, pe + start, seg_len, cmd, clen);
                 if (full != 0) { return full; }
             }
             start = i + 1;
@@ -140,52 +175,50 @@ fn _proc_path_lookup(cmd) {
     return 0;
 }
 
-# Build a minimal envp ["PATH=<value>", NULL] from the current PATH (or [NULL] if unset).
+# The environment a program is given: ["PATH=<value>", NULL], or [NULL] when PATH is unset. Every call
+# writes the same two words, so one that another thread makes meanwhile changes nothing.
+var _proc_envp_words[2];
 fn _proc_envp() {
-    var envp = alloc(16);
-    var pe = getenv("PATH");
-    if (pe == 0) {
-        store64(envp, 0);
-        return envp;
-    }
-    var pl = strlen(pe);
-    var pbuf = alloc(5 + pl + 1);
-    store8(pbuf, 80);
-    store8(pbuf + 1, 65);
-    store8(pbuf + 2, 84);
-    store8(pbuf + 3, 72);
-    store8(pbuf + 4, 61);
-    memcpy(pbuf + 5, pe, pl);
-    store8(pbuf + 5 + pl, 0);
-    store64(envp, pbuf);
-    store64(envp + 8, 0);
-    return envp;
+    store64(&_proc_envp_words, _proc_path_entry());
+    store64(&_proc_envp_words + 8, 0);
+    return &_proc_envp_words;
 }
 
-# Run `argv` (a vec of cstr ptrs) with optional `cwd_c` (cstr or 0); capture stdout/stderr/exit code.
-# Returns a 40-byte result { exit_code@0, stdout Str@8, stderr Str@16, ran@24, why@32 }. ran: 0 = not
-# found, 1 = it ran, 2 = found but not started, with the reason as a cstr at why@32 (the working
-# directory cannot be entered, the kernel refused the file, no pipe or process to be had). Treat any
-# ran != 1 as "nothing ran" — exit_code is 0 then.
-fn _proc_run(argv, cwd_c) {
-    var res = alloc(40);
-    store64(res, 0);
-    store64(res + 8, 0);
-    store64(res + 16, 0);
-    store64(res + 24, 0);
-    store64(res + 32, 0);
-
-    var cmd = vec_get(argv, 0);
-    var full = _proc_path_lookup(cmd);
+# Run `argv` (a vec of cstr ptrs) with optional `cwd_c` (cstr or 0) for `ms` milliseconds at most; capture
+# stdout/stderr/exit code. Everything it needs comes from the Allocator `al`. Returns a 40-byte result
+# { exit_code@0, stdout Str@8, stderr Str@16, ran@24 (SzalProcRan), why@32 }, or 0 when that is refused.
+# NOT_STARTED: it was found, and why@32 says why it does not run (a cstr: the working directory cannot be
+# entered, the kernel refused the file, no pipe or process to be had). LATE: it had not ended in time and has
+# been killed; stdout and stderr are what it wrote until then, and exit_code is -1.
+fn _proc_run(al, argv, cwd_c, ms) {
+    var res = alloc_via(al, 40);
+    if (res == 0) { return 0; }
+    var i = 0;
+    while (i < 40) { store64(res + i, 0); i = i + 8; }
+    var full = _proc_path_lookup(al, vec_get(argv, 0));
     if (full == 0) { return res; }
 
     #ifdef CYRIUS_TARGET_AGNOS
-    _proc_run_agnos(full, argv, cwd_c, res);
+    _proc_run_agnos(al, full, argv, cwd_c, ms, res);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    _proc_run_posix(full, argv, cwd_c, res);
+    _proc_posix(al, full, argv, cwd_c, ms, res);
     #endif
     return res;
+}
+
+# `res` for a program that did not start, `why` being a cstr.
+fn _proc_not_started(res, why) {
+    store64(res + 24, SZAL_PROC_NOT_STARTED);
+    store64(res + 32, why);
+    return res;
+}
+
+# The milliseconds left until `until` (clock_now_ns), rounded up; 0 when it has passed.
+fn _proc_left(until) {
+    var left = until - clock_now_ns();
+    if (left <= 0) { return 0; }
+    return (left + 999999) / 1000000;
 }
 
 #ifndef CYRIUS_TARGET_AGNOS
@@ -205,45 +238,54 @@ fn _proc_read_all(fd, buf, cap) {
     return total;
 }
 
-# Read the child's stdout (`o_r`) and stderr (`e_r`) until both are done, each up to PROC_BUF_SIZE
-# bytes into `obuf` / `ebuf`, and close them. Whichever has something is read, so a child that fills
-# one pipe while the other is open is never left waiting. A stream is done at EOF or when its buffer
-# is full; closing it then ends the child's next write to it. The byte counts go to counts@0 and
-# counts@8; returns 1 when a buffer filled up, else 0.
-fn _proc_drain(o_r, e_r, obuf, ebuf, counts) {
-    var pfd[16];
-    store32(&pfd, o_r);
-    store32(&pfd + 8, e_r);
-    var live = 2;
-    var full = 0;
-    store64(counts, 0);
-    store64(counts + 8, 0);
-    while (live > 0) {
-        store32(&pfd + 4, 1);     # POLLIN, revents cleared; poll skips an entry whose fd is -1
-        store32(&pfd + 12, 1);
-        syscall(SYS_POLL, &pfd, 2, 0 - 1);
+# Wait until `fd` has something to read, or its other end is closed: 1, or 0 when `until` comes first.
+fn _proc_await(fd, until) {
+    var pfd[8];
+    store32(&pfd, fd);
+    while (1 == 1) {
+        store32(&pfd + 4, 1);     # POLLIN, revents cleared
+        var left = _proc_left(until);
+        var n = syscall(SYS_POLL, &pfd, 1, left);
+        if (n > 0) { return 1; }
+        if (left == 0) { return 0; }
+    }
+    return 0;
+}
+
+# Read the child's stdout and stderr, the two descriptors in the pollfd array `pfd`, until both are done:
+# 1, or 0 when `until` comes first. Each goes to `obuf` / `ebuf`, up to PROC_BUF_SIZE bytes. Whichever has
+# something is read, so a child that fills one pipe while the other is open is never left waiting. A stream
+# is done at EOF or when its buffer is full, and is closed, which ends the child's next write to it; -1 is
+# then in its place in `pfd`. `counts`: the bytes in obuf@0 and in ebuf@8, and @16 1 when a buffer filled up.
+# It takes up where an earlier call left off.
+fn _proc_drain(pfd, obuf, ebuf, counts, until) {
+    while (load32(pfd) != 0xFFFFFFFF || load32(pfd + 8) != 0xFFFFFFFF) {
+        store32(pfd + 4, 1);      # POLLIN, revents cleared; poll skips an entry whose fd is -1
+        store32(pfd + 12, 1);
+        var left = _proc_left(until);
+        var ready = syscall(SYS_POLL, pfd, 2, left);
+        if (ready <= 0 && left == 0) { return 0; }
         var i = 0;
-        while (i < 2) {
-            if ((load32(&pfd + i * 8 + 4) >> 16) != 0) {
-                var fd = load32(&pfd + i * 8);
+        while (i < 2 && ready > 0) {
+            if ((load32(pfd + i * 8 + 4) >> 16) != 0) {
+                var fd = load32(pfd + i * 8);
                 var buf = obuf;
                 if (i == 1) { buf = ebuf; }
                 var have = load64(counts + i * 8);
                 var n = sys_read(fd, buf + have, PROC_BUF_SIZE - have);
                 if (n > 0) { have = have + n; }
                 store64(counts + i * 8, have);
-                if (have >= PROC_BUF_SIZE) { full = 1; }
+                if (have >= PROC_BUF_SIZE) { store64(counts + 16, 1); }
                 # A full buffer has room for 0 bytes, so it ends here at the next read.
                 if (n <= 0) {
                     sys_close(fd);
-                    store32(&pfd + i * 8, 0 - 1);
-                    live = live - 1;
+                    store32(pfd + i * 8, 0xFFFFFFFF);
                 }
             }
             i = i + 1;
         }
     }
-    return full;
+    return 1;
 }
 
 # Close every descriptor from `low` up that /proc/self/fd names. Returns 0, or -1 when that directory
@@ -313,6 +355,8 @@ fn _proc_child_fail(fd, step, err) {
 # The forked child, up to execve; it does not return, and it allocates nothing (another thread of the
 # host may have held the allocator's lock at the fork). The program gets this and nothing else of
 # the host's (parity-notes §22 has what Rust gives it):
+#   - a session of its own, so that it can be ended together with what it starts (_proc_end), and no
+#     terminal: one that would ask there for a password goes on without;
 #   - fd 0 is /dev/null, 1 and 2 are the capture pipes, and every other descriptor is closed: the
 #     listener and the clients' sockets of a server that hosts the tools stay in the server;
 #   - no signal is blocked, and SIGPIPE and SIGCHLD have their default action, whatever the host set for
@@ -323,6 +367,7 @@ fn _proc_child_fail(fd, step, err) {
 # overwrites an end that is still to be moved. w_w is the pipe for the program's wait status, or 0 when
 # the parent asks for that itself; with one, this process starts the program from a second fork.
 fn _proc_child(full, av, envp, cwd_c, o_w, e_w, s_w, w_w) {
+    sys_setsid();
     sys_dup2(o_w, 1);
     sys_dup2(e_w, 2);
     sys_dup2(s_w, 3);
@@ -394,20 +439,18 @@ fn _proc_status_at_risk() {
 
 # Why the child never became the program, from the step and errno it sent (a cstr).
 fn _proc_start_why(step, err) {
-    var sb = str_builder_new();
-    if (step == SZAL_PROC_STEP_CWD) {
-        str_builder_add_cstr(sb, "its working directory cannot be entered");
-    } elif (step == SZAL_PROC_STEP_STDIN) {
-        str_builder_add_cstr(sb, "/dev/null cannot be opened");
-    } elif (step == SZAL_PROC_STEP_FORK) {
-        str_builder_add_cstr(sb, "could not fork");
-    } else {
-        str_builder_add_cstr(sb, "the kernel refused to run it");
-    }
-    str_builder_add_cstr(sb, " (errno ");
-    str_builder_add_int(sb, 0 - err);
-    str_builder_add_cstr(sb, ")");
-    return str_cstr(str_builder_build(sb));
+    var what = "the kernel refused to run it";
+    if (step == SZAL_PROC_STEP_CWD) { what = "its working directory cannot be entered"; }
+    if (step == SZAL_PROC_STEP_STDIN) { what = "/dev/null cannot be opened"; }
+    if (step == SZAL_PROC_STEP_FORK) { what = "could not fork"; }
+    var n = strlen(what);
+    var p = alloc(n + 40);
+    if (p == 0) { return what; }
+    memcpy(p, what, n);
+    memcpy(p + n, " (errno ", 8);
+    n = n + 8 + fmt_int_buf(0 - err, p + n + 8);
+    memcpy(p + n, ")", 2);
+    return p;
 }
 
 # Reap `pid`. Returns its wait status, or -1 when there is none to be had: somebody else reaped it.
@@ -419,6 +462,147 @@ fn _proc_reap(pid) {
     if (r < 0) { return 0 - 1; }
     return load32(&st);
 }
+
+# _proc_reap until `until`: 1 with the status in status@0, or 0 when `pid` had not ended by then. It waits on
+# a pidfd (Linux 5.3), and without one looks again every few milliseconds.
+fn _proc_reap_until(pid, until, status) {
+    var st[8];
+    var pidfd = 0 - 1;
+    var nap = 1;
+    var tried = 0;
+    while (1 == 1) {
+        store64(&st, 0);
+        var r = sys_waitpid(pid, &st, 1);     # WNOHANG
+        if (r != 0 && r != 0 - SZAL_PROC_EINTR) {
+            if (pidfd >= 0) { sys_close(pidfd); }
+            store64(status, load32(&st));
+            if (r < 0) { store64(status, 0 - 1); }
+            return 1;
+        }
+        var left = _proc_left(until);
+        if (left == 0) {
+            if (pidfd >= 0) { sys_close(pidfd); }
+            return 0;
+        }
+        if (tried == 0) { pidfd = sys_pidfd_open(pid, 0); }
+        tried = 1;
+        if (pidfd >= 0) { _proc_await(pidfd, until); } else {
+            if (nap > left) { nap = left; }
+            sleep_ms(nap);
+            if (nap < 10) { nap = nap + 1; }
+        }
+    }
+    return 0;
+}
+
+# End the program that runs in the session of `pid`, with all it started: every process of its group, and
+# every descendant that /proc shows, which may have a session of its own. Each is stopped before its children
+# are asked for, so that it makes no more meanwhile and none of them is reaped, whose number another process
+# could then have.
+fn _proc_end(al, pid) {
+    # When it has ended itself, its number may be another process's by now: in a host that ignores SIGCHLD
+    # the kernel reaps it at once. Its group keeps the number for as long as there is somebody in it.
+    var st[8];
+    if (sys_waitpid(pid, &st, 1) != 0) {     # WNOHANG
+        sys_kill(0 - pid, SIGKILL);
+        return 0;
+    }
+    #ifdef CYRIUS_TARGET_LINUX
+    var pids = vec_new_a(al);
+    if (pids != 0) {
+        var until = clock_now_ns() + SZAL_PROC_STOP_MS * 1000000;
+        vec_push_a(al, pids, pid);
+        var i = 0;
+        while (i < vec_len(pids)) {
+            var one = vec_get(pids, i);
+            sys_kill(one, SIGSTOP);
+            _proc_each_task(al, one, "/stat", &_proc_halted, until);
+            _proc_each_task(al, one, "/children", &_proc_children, pids);
+            i = i + 1;
+        }
+        i = 1;
+        while (i < vec_len(pids)) { sys_kill(vec_get(pids, i), SIGKILL); i = i + 1; }
+    }
+    #endif
+    sys_kill(0 - pid, SIGKILL);
+    sys_kill(pid, SIGKILL);
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# Call `run(al, path, x)` with the path /proc/<pid>/task/<tid><file> of each thread of `pid`.
+fn _proc_each_task(al, pid, file, run, x) {
+    var path[96];
+    memcpy(&path, "/proc/", 6);
+    var n = 6 + fmt_int_buf(pid, &path + 6);
+    memcpy(&path + n, "/task", 6);
+    n = n + 5;
+    var dfd = sys_open(&path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd < 0) { return 0; }
+    store8(&path + n, 47);
+    var ents[2048];
+    var got = sys_getdents64(dfd, &ents, 2048);
+    while (got > 0) {
+        var off = 0;
+        while (off < got) {
+            var name = &ents + off + 19;    # linux_dirent64: d_reclen@16, d_name@19
+            if (load8(name) != 46) {
+                memcpy(&path + n + 1, name, strlen(name));
+                memcpy(&path + n + 1 + strlen(name), file, strlen(file) + 1);
+                fncall3(run, al, &path, x);
+            }
+            off = off + load16(&ents + off + 16);
+        }
+        got = sys_getdents64(dfd, &ents, 2048);
+    }
+    sys_close(dfd);
+    return 0;
+}
+
+# Wait until the thread whose stat file `path` is has stopped or is gone, but no longer than `until`. A
+# SIGSTOP does not wait itself: a thread that is in fork(2) ends it first, and has one child more then.
+fn _proc_halted(al, path, until) {
+    while (1 == 1) {
+        var buf[512];
+        var fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0) { return 0; }
+        var n = sys_read(fd, &buf, 512);
+        sys_close(fd);
+        # "<tid> (<name>) <state> ..", and a name may have parentheses itself.
+        while (n > 0 && load8(&buf + n - 1) != 41) { n = n - 1; }
+        if (n <= 0) { return 0; }
+        var state = load8(&buf + n + 1);
+        if (state != 82 && state != 83 && state != 68) { return 0; }    # R, S, D
+        if (_proc_left(until) == 0) { return 0; }
+        sleep_ms(1);
+    }
+    return 0;
+}
+
+# Append the numbers in the `children` file `path`, each with a space behind it, to `pids`. Nothing where the
+# kernel does not have that file (CONFIG_PROC_CHILDREN).
+fn _proc_children(al, path, pids) {
+    var fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) { return 0; }
+    var buf[1024];
+    var child = 0;
+    var got = sys_read(fd, &buf, 1024);
+    while (got > 0) {
+        var i = 0;
+        while (i < got) {
+            var c = load8(&buf + i);
+            if (c >= 48 && c <= 57) { child = child * 10 + c - 48; } elif (child > 0) {
+                vec_push_a(al, pids, child);
+                child = 0;
+            }
+            i = i + 1;
+        }
+        got = sys_read(fd, &buf, 1024);
+    }
+    sys_close(fd);
+    return 0;
+}
+#endif
 
 # The exit code to report for wait status `status`: the program's own, or -1 when a signal ended it
 # (Rust's `status.code().unwrap_or(-1)`) or nobody knows how it ended (`status` is -1). `cut` = 1 when
@@ -433,18 +617,16 @@ fn _proc_exit_code(status, cut) {
 
 # Linux: fork, make the child the program (see _proc_child), read its stdout and stderr to EOF, reap
 # it, and fill `res` (see _proc_run). `cwd_c` is the directory to start it in (cstr), or 0.
-fn _proc_run_posix(full, argv, cwd_c, res) {
+fn _proc_posix(al, full, argv, cwd_c, ms, res) {
+    var until = clock_now_ns() + ms * 1000000;
     var argc = vec_len(argv);
-    var av = alloc((argc + 1) * 8);
-    var i = 0;
-    while (i < argc) {
-        store64(av + i * 8, vec_get(argv, i));
-        i = i + 1;
-    }
+    var av = alloc_via(al, (argc + 1) * 8);
+    var obuf = alloc_via(al, PROC_BUF_SIZE);
+    var ebuf = alloc_via(al, PROC_BUF_SIZE);
+    if (av == 0 || obuf == 0 || ebuf == 0) { return _proc_not_started(res, "out of memory"); }
+    memcpy(av, load64(argv), argc * 8);
     store64(av + argc * 8, 0);
     var envp = _proc_envp();
-    var obuf = alloc(PROC_BUF_SIZE);
-    var ebuf = alloc(PROC_BUF_SIZE);
 
     # Three pipes: stdout, stderr, and the start pipe the child reports a failed start on. A fourth for
     # the program's wait status, where a process of szal's own has to wait for it.
@@ -454,24 +636,19 @@ fn _proc_run_posix(full, argv, cwd_c, res) {
     while (made < pipes) {
         if (sys_pipe(&fds + made * 8) < 0) {
             _proc_close_fds(&fds, made * 2);
-            store64(res + 24, 2);
-            store64(res + 32, "could not create a pipe");
-            return res;
+            return _proc_not_started(res, "could not create a pipe");
         }
         made = made + 1;
     }
-    var o_r = load32(&fds);
-    var e_r = load32(&fds + 8);
     var s_r = load32(&fds + 16);
+    var w_r = 0;
     var w_w = 0;
-    if (pipes == 4) { w_w = load32(&fds + 28); }
+    if (pipes == 4) { w_r = load32(&fds + 24); w_w = load32(&fds + 28); }
 
     var pid = sys_fork();
     if (pid < 0) {
         _proc_close_fds(&fds, pipes * 2);
-        store64(res + 24, 2);
-        store64(res + 32, "could not fork");
-        return res;
+        return _proc_not_started(res, "could not fork");
     }
     if (pid == 0) {
         _proc_child(full, av, envp, cwd_c, load32(&fds + 4), load32(&fds + 12), load32(&fds + 20), w_w);
@@ -480,35 +657,53 @@ fn _proc_run_posix(full, argv, cwd_c, res) {
     sys_close(load32(&fds + 12));
     sys_close(load32(&fds + 20));
     if (w_w != 0) { sys_close(w_w); }
+    var pfd[16];
+    store32(&pfd, load32(&fds));
+    store32(&pfd + 8, load32(&fds + 8));
 
+    # The start pipe ends when the program has begun.
     var msg[16];
-    var told = _proc_read_all(s_r, &msg, 16);
+    var told = 0;
+    var ended = _proc_await(s_r, until);
+    if (ended == 1) { told = _proc_read_all(s_r, &msg, 16); }
     sys_close(s_r);
     if (told != 0) {
-        sys_close(o_r);
-        sys_close(e_r);
-        if (w_w != 0) { sys_close(load32(&fds + 24)); }
+        sys_close(load32(&fds));
+        sys_close(load32(&fds + 8));
+        if (w_r != 0) { sys_close(w_r); }
         _proc_reap(pid);
-        store64(res + 24, 2);
-        store64(res + 32, _proc_start_why(load64(&msg), load64(&msg + 8)));
-        return res;
+        return _proc_not_started(res, _proc_start_why(load64(&msg), load64(&msg + 8)));
     }
 
-    var counts[16];
-    var cut = _proc_drain(o_r, e_r, obuf, ebuf, &counts);
+    # Both streams to their ends, then the program to its own: it may go on after it has closed them.
+    var counts[24];
+    memset(&counts, 0, 24);
     var status = 0 - 1;
-    if (w_w != 0) {
-        var sent[8];
-        if (_proc_read_all(load32(&fds + 24), &sent, 8) == 8) { status = load64(&sent); }
-        sys_close(load32(&fds + 24));
-        _proc_reap(pid);
+    if (ended == 1) { ended = _proc_drain(&pfd, obuf, ebuf, &counts, until); }
+    if (ended == 1 && w_r != 0) {
+        ended = _proc_await(w_r, until);
+        if (ended == 1) {
+            if (_proc_read_all(w_r, &status, 8) != 8) { status = 0 - 1; }
+            _proc_reap(pid);
+        }
+    } elif (ended == 1) { ended = _proc_reap_until(pid, until, &status); }
+
+    if (ended == 1) {
+        store64(res, _proc_exit_code(status, load64(&counts + 16)));
+        store64(res + 24, SZAL_PROC_RAN);
     } else {
-        status = _proc_reap(pid);
+        # Out of time. A killed process ends at once, but for one that is stuck in the kernel, which is not
+        # waited for longer than this.
+        _proc_end(al, pid);
+        if (load32(&pfd) != 0xFFFFFFFF) { sys_close(load32(&pfd)); }
+        if (load32(&pfd + 8) != 0xFFFFFFFF) { sys_close(load32(&pfd + 8)); }
+        _proc_reap_until(pid, clock_now_ns() + SZAL_PROC_KILL_MS * 1000000, &status);
+        store64(res, 0 - 1);
+        store64(res + 24, SZAL_PROC_LATE);
     }
-    store64(res, _proc_exit_code(status, cut));
-    store64(res + 8, str_new(obuf, load64(&counts)));
-    store64(res + 16, str_new(ebuf, load64(&counts + 8)));
-    store64(res + 24, 1);
+    if (w_r != 0) { sys_close(w_r); }
+    store64(res + 8, str_new_a(al, obuf, load64(&counts)));
+    store64(res + 16, str_new_a(al, ebuf, load64(&counts + 8)));
     return res;
 }
 
@@ -552,19 +747,16 @@ fn _proc_pull(fd, buf, have) {
     return 0 - 1;
 }
 
-# Block until child `pid` exits and reap it: its wait status (>= 0), or -1. WAIT_BLOCK first; its -1
-# (a kernel older than 1.57.7) or -2 (this caller cannot block now) falls back to polling waitpid#4,
-# which answers -2 while the child lives. (lib/process_agnos.cyr's _agp_wait, which szal cannot
-# reach: a consumer need not include lib/process.cyr.)
-fn _proc_wait(pid) {
-    var st = sys_waitpid_block(pid);
-    if (st >= 0) { return st; }
-    var polling = 1;
-    while (polling == 1) {
-        st = sys_waitpid(pid);
-        if (st != 0 - 2) { polling = 0; } else { sys_sleep_ms(1); }
+# Reap child `pid` when it exits, looking every millisecond until `until`: its wait status (>= 0), -1 when
+# there is none to be had, or -2 when it still runs then.
+fn _proc_wait(pid, until) {
+    while (1 == 1) {
+        var st = sys_waitpid(pid);
+        if (st != 0 - 2) { return st; }
+        if (_proc_left(until) == 0) { return 0 - 2; }
+        sys_sleep_ms(1);
     }
-    return st;
+    return 0 - 1;
 }
 
 # Spawn the argv blob `blob` (`blen` bytes, environment `env` / `elen`) in the directory `cwd_c`
@@ -573,9 +765,9 @@ fn _proc_wait(pid) {
 # its creator's directory (the environment szal sends names no PWD), so the host enters `cwd_c`, spawns,
 # and goes back. It enters its own directory first: one that has been removed could not be gone back to,
 # and szal_validate_path would confine to the wrong one from then on.
-fn _proc_spawn_in(blob, blen, env, elen, cwd_c) {
+fn _proc_spawn_in(al, blob, blen, env, elen, cwd_c) {
     if (cwd_c == 0) { return sys_spawn_argv(blob, blen, env, elen, SPAWN_F_CLEANFD); }
-    var home = _mcp_getcwd();    # 0 on a kernel without one, which sys_chdir then refuses
+    var home = _mcp_getcwd_a(al);    # 0 on a kernel without one, which sys_chdir then refuses
     if (sys_chdir(home) < 0) { return 0 - SZAL_PROC_NO_CWD; }
     if (sys_chdir(cwd_c) < 0) { return 0 - SZAL_PROC_NO_CWD; }
     var pid = sys_spawn_argv(blob, blen, env, elen, SPAWN_F_CLEANFD);
@@ -588,7 +780,11 @@ fn _proc_spawn_in(blob, blen, env, elen, cwd_c) {
 # PATH is unset — and a clean fd table: fd 0 at EOF, fd 1 and 2 redirected to our pipes, nothing else.
 # `cwd_c` is the directory to start it in (cstr), or 0. The exit code is the child's for an exit, and
 # -1 for a death by signal or when it could not be reaped (Rust's `status.code()` is None there).
-fn _proc_run_agnos(full, argv, cwd_c, res) {
+#
+# When `ms` have passed, kill#16 ends the program and every process below it (a kernel before 1.57.7 ends the
+# program alone).
+fn _proc_run_agnos(al, full, argv, cwd_c, ms, res) {
+    var until = clock_now_ns() + ms * 1000000;
     var argc = vec_len(argv);
     var blen = strlen(full) + 1;
     var i = 1;
@@ -596,7 +792,10 @@ fn _proc_run_agnos(full, argv, cwd_c, res) {
         blen = blen + strlen(vec_get(argv, i)) + 1;
         i = i + 1;
     }
-    var blob = alloc(blen);
+    var blob = alloc_via(al, blen);
+    var obuf = alloc_via(al, PROC_BUF_SIZE);
+    var ebuf = alloc_via(al, PROC_BUF_SIZE);
+    if (blob == 0 || obuf == 0 || ebuf == 0) { return _proc_not_started(res, "out of memory"); }
     var off = strlen(full) + 1;
     memcpy(blob, full, off);
     i = 1;
@@ -614,7 +813,8 @@ fn _proc_run_agnos(full, argv, cwd_c, res) {
     if (pe != 0) {
         var pl = strlen(pe);
         elen = 5 + pl + 1;
-        env = alloc(elen);
+        env = alloc_via(al, elen);
+        if (env == 0) { return _proc_not_started(res, "out of memory"); }
         memcpy(env, "PATH=", 5);
         memcpy(env + 5, pe, pl + 1);
     }
@@ -629,9 +829,7 @@ fn _proc_run_agnos(full, argv, cwd_c, res) {
                 sys_close(load64(&fds + made * 16));
                 sys_close(load64(&fds + made * 16 + 8));
             }
-            store64(res + 24, 2);
-            store64(res + 32, "could not create a pipe");
-            return res;
+            return _proc_not_started(res, "could not create a pipe");
         }
         made = made + 1;
     }
@@ -646,7 +844,7 @@ fn _proc_run_agnos(full, argv, cwd_c, res) {
     if (armed == 0) { armed = sys_exec_redirect_add(2, e_w); }
     if (armed == 0) { armed = sys_exec_redirect_add(0, i_r); }
     var pid = 0 - 1;
-    if (armed == 0) { pid = _proc_spawn_in(blob, blen, env, elen, cwd_c); }
+    if (armed == 0) { pid = _proc_spawn_in(al, blob, blen, env, elen, cwd_c); }
     # A spawn disarms whatever it answers; a run that never reached one has to.
     if (armed != 0 || pid == 0 - SZAL_PROC_NO_CWD) { sys_exec_redirect_clear(); }
     sys_close(o_w);
@@ -655,17 +853,11 @@ fn _proc_run_agnos(full, argv, cwd_c, res) {
     if (pid < 0) {
         sys_close(o_r);
         sys_close(e_r);
-        store64(res + 24, 2);
-        if (armed == 0) {
-            store64(res + 32, _proc_spawn_why(pid));
-        } else {
-            store64(res + 32, "could not redirect the program's input and output (a pipe fd past 31)");
-        }
-        return res;
+        if (armed == 0) { return _proc_not_started(res, _proc_spawn_why(pid)); }
+        return _proc_not_started(res, "could not redirect the program's input and output (a pipe fd past 31)");
     }
 
-    var obuf = alloc(PROC_BUF_SIZE);
-    var ebuf = alloc(PROC_BUF_SIZE);
+    var late = 0;
     var on = 0;
     var en = 0;
     var o_live = 1;
@@ -692,104 +884,125 @@ fn _proc_run_agnos(full, argv, cwd_c, res) {
                 if (h > 0) { moved = 1; }
             }
         }
-        if (moved == 0) {
+        # Out of time: the program is killed, and what it had written is read to the end of the pipes, which
+        # comes with its death.
+        if (late == 0 && _proc_left(until) == 0) {
+            late = 1;
+            if (sys_kill_tree(pid, 9) < 0) { sys_kill(pid, 9); }
+            until = clock_now_ns() + SZAL_PROC_KILL_MS * 1000000;
+        } elif (_proc_left(until) == 0) {
+            if (o_live == 1) { o_live = 0; sys_close(o_r); }
+            if (e_live == 1) { e_live = 0; sys_close(e_r); }
+        } elif (moved == 0) {
             if (o_live + e_live > 0) { sys_sleep_ms(1); }
         }
     }
 
-    var st = _proc_wait(pid);
+    var st = _proc_wait(pid, until);
+    if (st == 0 - 2) {
+        late = 1;
+        if (sys_kill_tree(pid, 9) < 0) { sys_kill(pid, 9); }
+        _proc_wait(pid, clock_now_ns() + SZAL_PROC_KILL_MS * 1000000);
+    }
     var code = 0 - 1;
-    if (st >= 0) {
+    if (st >= 0 && late == 0) {
         if (WIFSIGNALED(st) == 0) { code = WEXITSTATUS(st); }
     }
     store64(res, code);
-    store64(res + 8, str_new(obuf, on));
-    store64(res + 16, str_new(ebuf, en));
-    store64(res + 24, 1);
+    store64(res + 8, str_new_a(al, obuf, on));
+    store64(res + 16, str_new_a(al, ebuf, en));
+    store64(res + 24, SZAL_PROC_RAN);
+    if (late == 1) { store64(res + 24, SZAL_PROC_LATE); }
     return res;
 }
 #endif
 
+# --- the tools ---
+
+# The time limit under `field` of the arguments `o` into out@0, `def` when there is none (a negative one is
+# none), and 0 returned; or the validation error when it is past `max`.
+fn _ans_time_arg(o, field, def, max, out) {
+    store64(out, def);
+    var tv = _sj_get(o, field);
+    if (_szal_json_is_u64(tv) == 1) { store64(out, _szal_json_int(tv)); }
+    if (load64(out) <= max) { return 0; }
+    if (streq(field, "timeout_secs") == 1) { return _mcp_limit("timeout_secs must be at most ", max, ""); }
+    return _mcp_limit("timeout_ms must be at most ", max, "");
+}
+
 # szal_exec: run a PATH-resolved command (no shell) and report exit/stdout/stderr. Mirrors Exec::call
 # (process_tools.rs 29-107).
-fn _exec_handler(args, claims) {
-    var o = _proc_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var cv = bayan_json_v_obj_get_by_cstr(o, "command");
-    if (bayan_json_v_is_str(cv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: command"));
-        return str_data(e);
-    }
-    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
+fn _exec_handler(args, claims) { return _ans_call(args, &_exec_run); }
+fn _exec_run(al, o) {
+    var cv = _sj_get(o, "command");
+    if (bayan_json_v_is_str(cv) == 0) { return _ans_missing(al, "command"); }
+    if (_mcp_args_nul(o) == 1) { return _ans_nul(al); }
     var command = bayan_json_v_str(cv);
     if (_proc_cmd_has_path(command) == 1) {
-        var ep = szal_result_error_typed(SZAL_MCP_PERMISSION_DENIED,
-          str_from("command must be a plain executable name, not a path — use PATH lookup"));
-        return str_data(ep);
+        return _ans_err(al, SZAL_MCP_PERMISSION_DENIED,
+          "command must be a plain executable name, not a path — use PATH lookup");
     }
 
-    var argv = vec_new();
-    vec_push(argv, str_cstr(command));
-    var av = bayan_json_v_obj_get_by_cstr(o, "args");
-    if (bayan_json_v_is_arr(av) == 1) {
-        var n = bayan_json_v_arr_len(av);
-        var i = 0;
-        while (i < n) {
-            var a = bayan_json_v_arr_get(av, i);
-            if (bayan_json_v_is_str(a) == 1) { vec_push(argv, str_cstr(bayan_json_v_str(a))); }
-            i = i + 1;
+    var argv = vec_new_a(al);
+    if (argv == 0) { return 0; }
+    vec_push_a(al, argv, _cstr_a(al, command));
+    var av = _sj_get(o, "args");
+    var n = bayan_json_v_arr_len(av);
+    var i = 0;
+    while (i < n) {
+        var a = bayan_json_v_arr_get(av, i);
+        if (bayan_json_v_is_str(a) == 1) {
+            if (vec_push_a(al, argv, _cstr_a(al, bayan_json_v_str(a))) != 0) { return 0; }
         }
+        i = i + 1;
     }
+
+    var ms = 0;
+    var too_long = _ans_time_arg(o, "timeout_ms", DEFAULT_EXEC_TIMEOUT_MS, SZAL_MAX_TIMEOUT_MS, &ms);
+    if (too_long != 0) { return too_long; }
 
     var cwd_c = 0;
-    var cwv = bayan_json_v_obj_get_by_cstr(o, "cwd");
+    var cwv = _sj_get(o, "cwd");
     if (bayan_json_v_is_str(cwv) == 1) {
-        var vr_t, vr_v = szal_validate_path(bayan_json_v_str(cwv));
-        if (is_err_result(vr_t) == 1) {
-            var ec = szal_result_error_typed(SZAL_MCP_PERMISSION_DENIED, err_code_of(vr_t, vr_v));
-            return str_data(ec);
-        }
-        cwd_c = str_cstr(result_unwrap(vr_t, vr_v));
+        var vr_t, vr_v = _mcp_validate_a(al, bayan_json_v_str(cwv));
+        if (is_err_result(vr_t) == 1) { return _ans_err_str(al, SZAL_MCP_PERMISSION_DENIED, err_code_of(vr_t, vr_v)); }
+        cwd_c = str_data(result_unwrap(vr_t, vr_v));
     }
+    if (_call_why(al) != SZAL_CALL_FINE) { return 0; }
 
-    var res = _proc_run(argv, cwd_c);
-    if (load64(res + 24) != 1) {
-        var eb = str_builder_new();
-        str_builder_add_cstr(eb, "command failed: ");
-        str_builder_add(eb, command);
-        if (load64(res + 24) == 2) {
-            str_builder_add_cstr(eb, " could not be started: ");
-            str_builder_add_cstr(eb, load64(res + 32));
-        } else {
-            str_builder_add_cstr(eb, " not found");
-        }
-        var er = szal_result_error_typed(SZAL_MCP_IO_ERROR, str_builder_build(eb));
-        return str_data(er);
+    var res = _proc_run(al, argv, cwd_c, ms);
+    if (res == 0) { return 0; }
+    var ran = load64(res + 24);
+    if (ran == SZAL_PROC_NOT_FOUND) {
+        return _ans_err3(al, SZAL_MCP_IO_ERROR, "command failed: ", command, " not found");
+    }
+    if (ran == SZAL_PROC_NOT_STARTED) {
+        var why = _text3_a(al, " could not be started: ", str_from_a(al, load64(res + 32)), "");
+        if (why == 0) { return 0; }
+        return _ans_err3(al, SZAL_MCP_IO_ERROR, "command failed: ", command, str_data(why));
     }
 
     var code = load64(res);
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("exit_code"), bayan_json_v_int_new(code));
-    bayan_json_v_obj_set(out, str_from("stdout"), bayan_json_v_str_new(load64(res + 8)));
-    bayan_json_v_obj_set(out, str_from("stderr"), bayan_json_v_str_new(load64(res + 16)));
     var success = 0;
     if (code == 0) { success = 1; }
-    bayan_json_v_obj_set(out, str_from("success"), bayan_json_v_bool_new(success));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "exit_code", _sj_int(al, code));
+    _sj_set(al, out, "stdout", _sj_str(al, load64(res + 8)));
+    _sj_set(al, out, "stderr", _sj_str(al, load64(res + 16)));
+    _sj_set(al, out, "success", _sj_bool(al, success));
+    if (ran != SZAL_PROC_LATE) { return _ans_json(al, out); }
+    # Rust answers with the words alone. They stand beside what the command wrote until then.
+    _sj_set(al, out, "error", _sj_str(al, _text3_a(al, "command timed out after ", str_from_int_a(al, ms), "ms")));
+    return _ans_json_as(al, out, SZAL_MCP_TIMEOUT);
 }
 
 # szal_pid: the current process id (sys_getpid: getpid#39 on Linux x86_64, #2 on agnos). Mirrors Pid::call
 # (process_tools.rs 118-123).
-fn _pid_handler(args, claims) {
-    var p = sys_getpid();
-    var ps = str_from_int(p);
-    var r = szal_result_ok(ps);
-    return str_data(r);
-}
+fn _pid_handler(args, claims) { return _ans_plain(&_pid_run); }
+fn _pid_run(al, args) { return _ans_ok(al, str_from_int_a(al, sys_getpid())); }
 
-# Trim trailing whitespace (newline/space/tab/cr) from a Str.
-fn _proc_trim_end(s) {
+# Trim trailing whitespace (newline/space/tab/cr) from a Str: a Str through `al`, or 0 when refused.
+fn _proc_trim_end(al, s) {
     var n = str_len(s);
     var d = str_data(s);
     var trimming = 1;
@@ -799,52 +1012,57 @@ fn _proc_trim_end(s) {
             if (c == 10 || c == 13 || c == 32 || c == 9) { n = n - 1; } else { trimming = 0; }
         }
     }
-    return str_new(d, n);
+    return str_new_a(al, d, n);
 }
 
 # szal_which: is `command` on PATH? Mirrors Which::call (process_tools.rs 139-174).
-fn _which_handler(args, claims) {
-    var o = _proc_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var cv = bayan_json_v_obj_get_by_cstr(o, "command");
-    if (bayan_json_v_is_str(cv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: command"));
-        return str_data(e);
-    }
-    if (_mcp_args_nul(o) == 1) { return _mcp_args_nul_error(); }
+fn _which_handler(args, claims) { return _ans_call(args, &_which_run); }
+fn _which_run(al, o) {
+    var cv = _sj_get(o, "command");
+    if (bayan_json_v_is_str(cv) == 0) { return _ans_missing(al, "command"); }
+    if (_mcp_args_nul(o) == 1) { return _ans_nul(al); }
     var command = bayan_json_v_str(cv);
-
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("command"), bayan_json_v_str_new(command));
+    var path = 0;
     #ifdef CYRIUS_TARGET_AGNOS
     # agnos ships no `which`: look the name up as szal_exec would. A path form is never found
     # (szal_exec refuses one), so this cannot probe for files outside PATH.
-    var full = 0;
-    if (_proc_cmd_has_path(command) == 0) {
-        if (str_len(command) > 0) { full = _proc_path_lookup(str_cstr(command)); }
-    }
-    if (full != 0) {
-        bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(1));
-        bayan_json_v_obj_set(out, str_from("path"), bayan_json_v_str_new(str_from(full)));
-    } else {
-        bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(0));
+    if (_proc_cmd_has_path(command) == 0 && str_len(command) > 0) {
+        var full = _proc_path_lookup(al, _cstr_a(al, command));
+        if (full != 0) { path = str_from_a(al, full); }
     }
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    var argv = vec_new();
-    vec_push(argv, str_cstr(str_from("which")));
-    vec_push(argv, "--");              # `--version` is a name to look up here, and no option
-    vec_push(argv, str_cstr(command));
-    var res = _proc_run(argv, 0);
-    if (load64(res + 24) == 1 && load64(res) == 0) {
-        bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(1));
-        bayan_json_v_obj_set(out, str_from("path"), bayan_json_v_str_new(_proc_trim_end(load64(res + 8))));
-    } else {
-        bayan_json_v_obj_set(out, str_from("found"), bayan_json_v_bool_new(0));
-    }
+    var argv = vec_new_a(al);
+    if (argv == 0) { return 0; }
+    vec_push_a(al, argv, "which");
+    vec_push_a(al, argv, "--");        # `--version` is a name to look up here, and no option
+    vec_push_a(al, argv, _cstr_a(al, command));
+    if (_call_why(al) != SZAL_CALL_FINE) { return 0; }
+    var res = _proc_run(al, argv, 0, _proc_helper_ms);
+    if (res == 0) { return 0; }
+    if (load64(res + 24) == SZAL_PROC_LATE) { return _ans_helper_late("which"); }
+    if (load64(res + 24) == SZAL_PROC_RAN && load64(res) == 0) { path = _proc_trim_end(al, load64(res + 8)); }
     #endif
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "command", _sj_str(al, command));
+    if (path != 0) {
+        _sj_set(al, out, "found", _sj_bool(al, 1));
+        _sj_set(al, out, "path", _sj_str(al, path));
+    } else {
+        _sj_set(al, out, "found", _sj_bool(al, 0));
+    }
+    return _ans_json(al, out);
+}
+
+# The timeout error for `program` (a short cstr), which a tool started for itself.
+fn _ans_helper_late(program) {
+    var text[96];
+    var n = strlen(program);
+    memcpy(&text, program, n);
+    memcpy(&text + n, " timed out after ", 17);
+    n = n + 17 + fmt_int_buf(_proc_helper_ms, &text + n + 17);
+    memcpy(&text + n, "ms", 2);
+    return _mcp_answer(&text, n + 2, SZAL_MCP_TIMEOUT);
 }
 
 # --- schema property builders ---
@@ -860,7 +1078,7 @@ fn _exec_props() {
     vec_push(v, schema_prop_new("cwd",
         "{ \"type\": \"string\", \"description\": \"Working directory (optional)\" }"));
     vec_push(v, schema_prop_new("timeout_ms",
-        "{ \"type\": \"integer\", \"description\": \"Timeout in milliseconds (default: 30000)\" }"));
+        "{ \"type\": \"integer\", \"description\": \"Timeout in milliseconds (default: 30000, max: 600000)\" }"));
     return v;
 }
 

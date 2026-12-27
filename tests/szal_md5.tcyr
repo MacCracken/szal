@@ -37,6 +37,29 @@ fn main() {
             80),
         "57edf4a22be3c955ac49da2e2107b67a", "md5 80-byte digit string");
 
+    # The last block holds 55 bytes at most beside the length; from 56 on there is one more. (Python's hashlib.)
+    test_group("md5_hex — where the padding takes another block");
+    var letters = alloc(300);
+    memset(letters, 97, 300);
+    assert_streq(md5_hex(letters, 55), "ef1772b6dff9a122358552954ad0df65", "55 letters");
+    assert_streq(md5_hex(letters, 56), "3b0c8ac703f828b04c6c197006d17218", "56");
+    assert_streq(md5_hex(letters, 57), "652b906d60af96844ebd21b674f35e93", "57");
+    assert_streq(md5_hex(letters, 63), "b06521f39153d618550606be297466d5", "63");
+    assert_streq(md5_hex(letters, 64), "014842d480b571495a4a0363793f7367", "64");
+    assert_streq(md5_hex(letters, 65), "c743a45e0d2e6a95cb859adae0248435", "65");
+    assert_streq(md5_hex(letters, 119), "8a7bd0732ed6a28ce75f6dabc90e1613", "119");
+    assert_streq(md5_hex(letters, 120), "5f61c0ccad4cac44c75ff505e1f1e537", "120");
+    # Every length from 0 to 299, byte i of a text of n being i * 7 + n; the digest of all their digests.
+    var all = alloc(300 * 16);
+    var n = 0;
+    while (n < 300) {
+        var i = 0;
+        while (i < n) { store8(letters + i, (i * 7 + n) & 255); i = i + 1; }
+        md5(letters, n, all + n * 16);
+        n = n + 1;
+    }
+    assert_streq(md5_hex(all, 300 * 16), "07078cab541bc45f0a66e2c0213a32f4", "300 lengths");
+
     test_group("md5 — raw 16-byte digest");
     # Spot-check the raw byte API against the first/last bytes of the 'abc' digest
     # (900150983cd24fb0d6963f7d28e17f72): first byte 0x90, last byte 0x72.

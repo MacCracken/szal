@@ -63,6 +63,42 @@ fn t_bin_to_dec() {
     return 0;
 }
 
+# The shortest and the longest numbers, in every base.
+fn _converted(value, from, to, want) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"value\": \"");
+    str_builder_add_cstr(sb, value);
+    str_builder_add_cstr(sb, "\", \"from_base\": ");
+    str_builder_add_int(sb, from);
+    str_builder_add_cstr(sb, ", \"to_base\": ");
+    str_builder_add_int(sb, to);
+    str_builder_add_cstr(sb, "}");
+    var text = _result_text(_call(&_base_convert_handler, str_cstr(str_builder_build(sb))));
+    return assert_streq(str_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(bayan_json_v_parse(text),
+        "result"))), want, want);
+}
+fn t_convert_ends() {
+    _converted("0", 10, 2, "0b0");
+    _converted("0", 10, 8, "0o0");
+    _converted("0", 10, 10, "0");
+    _converted("0", 10, 16, "0x0");
+    _converted("1", 10, 2, "0b1");
+    _converted("7", 10, 8, "0o7");
+    _converted("7", 10, 16, "0x7");
+    _converted("9", 10, 10, "9");
+    _converted("9", 10, 16, "0x9");
+    _converted("10", 10, 16, "0xa");
+    _converted("F", 16, 16, "0xf");
+    _converted("16", 10, 16, "0x10");
+    _converted("0b10", 2, 10, "2");
+    _converted("0o17", 8, 10, "15");
+    _converted("00", 10, 10, "0");
+    _converted("9223372036854775807", 10, 16, "0x7fffffffffffffff");
+    _converted("9223372036854775807", 10, 2,
+        "0b111111111111111111111111111111111111111111111111111111111111111");
+    return 0;
+}
+
 # An unsupported base is a validation error.
 fn t_bad_base() {
     var r = _call(&_base_convert_handler, "{\"value\": \"5\", \"from_base\": 3, \"to_base\": 10}");
@@ -162,6 +198,7 @@ fn main() {
     t_dec_to_hex();
     t_hex_to_bin();
     t_bin_to_dec();
+    t_convert_ends();
     t_bad_base();
     t_bad_digit();
 

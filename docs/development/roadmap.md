@@ -13,7 +13,7 @@
 ## Target
 
 **Rust 1.2.0 → Cyrius 2.0.0.** Plain SemVer from 2.0.0 onward (majra is the precedent).
-Toolchain pinned in `cyrius.cyml` (`cyrius = "6.7.24"` at 2.4.0; 6.1.33 at M0 — history in [`state.md`](state.md)). `VERSION` is the single source of truth.
+Toolchain pinned in `cyrius.cyml` (`cyrius = "6.7.24"` since 2.4.0; 6.1.33 at M0 — history in [`state.md`](state.md)). `VERSION` is the single source of truth.
 
 ## Pre-port decisions
 
@@ -30,7 +30,7 @@ Toolchain pinned in `cyrius.cyml` (`cyrius = "6.7.24"` at 2.4.0; 6.1.33 at M0 �
 | Logging under threads | szal's own emit/metric/log calls stay on the MAIN thread (workers only run handlers), so sakshi is never touched cross-thread — no logging thread needed | ✅ decided + implemented |
 | Pub/sub lag semantics | majra bounded-chan drop-newest vs tokio broadcast drop-oldest — contract change | ⏳ open (M3 stream/bus) |
 | `validate_path` symlink semantics | component-walk + readlink (closest parity) vs lexical-only, which 2.0.0 took: a link inside the working directory is followed out of it, for reading and writing (parity-notes §27) | ⏳ open (M3 MCP, security-relevant) |
-| `szal_http` and names | look a name up and refuse one that leads to a private address, which also stops a host from asking its own services by name, vs only the address in the URL, as Rust and 2.4.0 have it ([issue](issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md), parity-notes §23) | ⏳ open (security-relevant) |
+| `szal_http` and names | look a name up and refuse one that leads to a private address, which also stops a host from asking its own services by name, vs only the address in the URL, as Rust and 2.4.1 have it ([issue](issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md), parity-notes §23) | ⏳ open (security-relevant) |
 
 ## Milestones
 
@@ -54,7 +54,7 @@ Foundation modules (no engine, no MCP — pure data + algorithms):
 - [x] `src/state.cyr` — `WorkflowState` FSM (8 states, exact transition table; Display + serde PascalCase forms)
 - [x] `src/step.cyr` — `StepDef` heap struct + builders, backoff math, `StepStatus`, `StepResult`, `step_to/from_json`
 - [x] `src/condition.cyr` — DSL tokenizer→parser→evaluator, compiled cache, `render_template`, `cond_build_step_context`
-- [x] `src/flow.cyr` — `FlowDef` + builders, `flow_validate` (Dag DFS cycle check), `flow_to/from_json`
+- [x] `src/flow.cyr` — `FlowDef` + builders, `flow_validate` (Dag cycle check; a peel-off since 2.4.1, so a chain takes no stack), `flow_to/from_json`
 - [x] `src/bus.cyr` — `WorkflowEvent`/`EventType` (11), `event_topic`, `event_to_json`, `otel_event_sink` (majra-backed `EventBus` deferred to M3)
 - [x] `src/migration.cyr` — `MigrationRegistry`, `migration_register`, `latest_version`, `migrate_to`/`migrate_latest` (pure, sync)
 - [x] Foundation tests (`szal_core.tcyr` + per-module suites) — Rust unit + proptest assertions ported
@@ -94,7 +94,7 @@ Foundation modules (no engine, no MCP — pure data + algorithms):
 
 - [ ] Test parity: port 294 Rust assertions across split `.tcyr` suites (fn-table cap)
 - [x] `benches/bench_all.bcyr` — emit CSV-compatible rows; `scripts/bench-history.sh` rewrite ✅ 15 benchmarks (the 14 names `benchmarks/history.csv` has tracked since v1.0.1, plus `engine_sequential_10_no_timeout`). Replaces the never-compiling `tests/szal.bcyr` stub — which was in the wrong dir per §1.9 *and* called a `bench()` function that does not exist in `lib/bench.cyr`. Every fixture is pre-checked before timing (22 assertions) so a benchmark can't silently measure an early-error path. `bench-history.sh` now builds/runs the Cyrius harness and parses the harness's machine-readable `BENCHDATA` lines instead of `cargo bench`/criterion (NOT the lossy `bench_report` line — see the script header); `--dry-run` added for CI. **Finding: `engine_sequential_10` is 11.5 ms vs 116 µs for the same flow with `timeout_ms = STEP_I64_MAX` — the `sleep_ms(1)` poll loop in `_run_attempt` (`engine_step_exec.cyr`) is ~99 % of per-step engine cost.** Numbers at version ≥ 2.0.0 are Cyrius; 1.0.1–1.2.0 rows are Rust/criterion — same workload shape, different implementation, so don't read the step between them as a regression.
-- [x] `fuzz/*.fcyr` — property harnesses ✅ **5** harnesses, 356 k properties/run, ~1.6 s total: `condition_expr` (tokenizer/parser/evaluator/cache/templates — algebraic laws: De Morgan, precedence, double negation, idempotence), `flow_validate` (cycle detection **differentially checked against an independent Kahn peel-off** written in the harness, + mode/trigger/hierarchical rules + flow JSON round-trip), `step_json` (the §fuzz `step_deser` target — StepDef/StepResult round-trip incl. recursive `sub_steps`, enum wire forms, saturating backoff math), `state_json` (state transitions + the Display-vs-serde split, exhaustive), `hash_uuid` (RFC 1321 vectors + RFC 4122 round-trip). Shared prelude at `fuzz/fuzz_util.cyr` (seeded deterministic PRNG — a failure replays exactly from the printed seed). Covers all four originally-planned targets (step deser, flow deser, flow validate, state transitions) plus condition parsing and md5/uuid. **Validated by mutation testing: 15 deliberately-injected bugs, 15 caught.**
+- [x] `fuzz/*.fcyr` — property harnesses ✅ **5** harnesses, 359 k properties/run, ~1.6 s total: `condition_expr` (tokenizer/parser/evaluator/cache/templates — algebraic laws: De Morgan, precedence, double negation, idempotence), `flow_validate` (cycle detection **differentially checked against an independent Kahn peel-off** written in the harness, and since 2.4.1, when `flow_validate` became one itself, against the graph's transitive closure as well, + mode/trigger/hierarchical rules + flow JSON round-trip), `step_json` (the §fuzz `step_deser` target — StepDef/StepResult round-trip incl. recursive `sub_steps`, enum wire forms, saturating backoff math), `state_json` (state transitions + the Display-vs-serde split, exhaustive), `hash_uuid` (RFC 1321 vectors + RFC 4122 round-trip). Shared prelude at `fuzz/fuzz_util.cyr` (seeded deterministic PRNG — a failure replays exactly from the printed seed). Covers all four originally-planned targets (step deser, flow deser, flow validate, state transitions) plus condition parsing and md5/uuid. **Validated by mutation testing: 15 deliberately-injected bugs, 15 caught.**
 - [ ] `cyrius audit` (self-host + test + fmt + lint) green; `cyrius capacity --check`
 - [ ] `docs/benchmarks-rust-v-cyrius.md` — head-to-head (prerequisite for retiring `rust-old/`)
 
@@ -107,7 +107,7 @@ Foundation modules (no engine, no MCP — pure data + algorithms):
 - [ ] NEW: `docs/adr/0003-port-from-rust-to-cyrius.md` (0002 went to the 2.2.0 namespace decision), `DEPS-PATTERN.md`, `docs/development/semver.md`, `docs/cyrius-feedback.md`
 - [ ] `.github/workflows/{ci,release}.yml` (bote/majra 6.x model); `Makefile`/`scripts` → cyrius CLI
 - [ ] `dist/szal.cyr` + `dist/szal-core.cyr` committed (the consumer profile `dist/szal-mcp.cyr` shipped at 2.2.0; the full profiles need majra / ai-hwaccel declared, because the engine names their enum constants and `cyrius distlib`'s standalone compile check refuses undefined constants). Checked again on cyrius 6.7.24: still refused, by design. (`cyrius.lock` is committed; from cyrius 6.6.20 `cyrius build` writes it)
-- [x] zugot `marketplace/szal.cyml` rewritten on the Cyrius shape ✅ (seen at 2.4.0: its recipe installs szal 2.3.3)
+- [x] zugot `marketplace/szal.cyml` rewritten on the Cyrius shape ✅ (seen at 2.4.1: its recipe installs szal 2.4.0)
 - [ ] Tag `2.0.0` (release workflow asserts tag == VERSION)
 
 ## Deferred (post-2.0.0)
@@ -124,7 +124,7 @@ Foundation modules (no engine, no MCP — pure data + algorithms):
 ## Consumer contract
 
 - **The rule (ADR 0002):** szal owns its namespace. Anything a consumer links is `szal_`/`SZAL_`-prefixed or checked by `scripts/scan-collisions.sh --consumer`, and the libraries szal vendors stay byte-identical to their releases — so szal compiles against the same files its consumers vendor. Never export bare `mcp_*` (daimon owns that prefix).
-- **hoosh** (Cyrius gateway): vendors **`dist/szal-mcp.cyr`** since its 2.12.1 — the 54 MCP tools, registered into hoosh's own dispatcher. `scripts/consumer-check.sh ../hoosh` passes against hoosh 3.0.2 with the 2.4.0 bundle in place of its 2.3.3 copy.
+- **hoosh** (Cyrius gateway): vendors **`dist/szal-mcp.cyr`** since its 2.12.1 — the 54 MCP tools, registered into hoosh's own dispatcher. `scripts/consumer-check.sh ../hoosh` passes against hoosh 3.0.3 with the 2.4.1 bundle in place of its 2.4.0 copy.
 - **daimon** (Cyrius): no szal dep today; `dist/szal-mcp.cyr` is the same shape it would take.
 - **AgnosAI** (a Cyrius repo now): no szal dep today — no Cyrius contract yet.
 - **sutra**, **samay**: planned consumers of `dist/szal.cyr` (the full engine bundle, M5).

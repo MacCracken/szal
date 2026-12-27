@@ -290,14 +290,17 @@ fn step_hardware(s) { return load64(s + SD_HARDWARE); }
 # v4 UUID id, empty description, timeout_ms 30000, max_retries 0, retry_delay_ms 1000, backoff
 # Fixed, rollbackable false, all optionals None, empty depends_on/sub_steps, trigger_mode All,
 # hardware REQ_NONE. Mirrors StepDef::new (step.rs 155-174). Returns 0 on OOM.
-fn step_new(name) {
-    var s = alloc(STEPDEF_SIZE);
+fn step_new(name) { return _step_new_a(default_alloc(), name); }
+
+# step_new through the Allocator `al`.
+fn _step_new_a(al, name) {
+    var s = alloc_via(al, STEPDEF_SIZE);
     if (s == 0) { return 0; }
     var hi, lo = szal_uuid_generate();
     store64(s + SD_ID_HI, hi);
     store64(s + SD_ID_LO, lo);
     store64(s + SD_NAME, name);
-    store64(s + SD_DESCRIPTION, str_from(""));
+    store64(s + SD_DESCRIPTION, str_from_a(al, ""));
     store64(s + SD_TIMEOUT_MS, 30000);
     store64(s + SD_MAX_RETRIES, 0);
     store64(s + SD_RETRY_DELAY_MS, 1000);
@@ -306,9 +309,12 @@ fn step_new(name) {
     store64(s + SD_STEP_TYPE, 0);
     store64(s + SD_CONFIG, 0);
     store64(s + SD_CONDITION, 0);
-    store64(s + SD_DEPENDS_ON, vec_new());
+    var deps = vec_new_a(al);
+    var subs = vec_new_a(al);
+    if (step_description(s) == 0 || deps == 0 || subs == 0) { return 0; }
+    store64(s + SD_DEPENDS_ON, deps);
     store64(s + SD_TRIGGER_MODE, SZAL_TRIGGER_ALL);
-    store64(s + SD_SUB_STEPS, vec_new());
+    store64(s + SD_SUB_STEPS, subs);
     store64(s + SD_HARDWARE, REQ_NONE);
     return s;
 }
@@ -346,12 +352,17 @@ fn step_with_rollback(s) {
 # (step.rs 202-205.)
 fn step_depends_on_add(s, hi, lo) {
     if (s == 0) { return 0; }
-    var dep = alloc(DEP_SIZE);
-    if (dep == 0) { return s; }
+    _step_dep_a(default_alloc(), s, hi, lo);
+    return s;
+}
+
+# Append a dependency id to `s` through the Allocator `al` that made it. 0, or -1 when refused.
+fn _step_dep_a(al, s, hi, lo) {
+    var dep = alloc_via(al, DEP_SIZE);
+    if (dep == 0) { return 0 - 1; }
     store64(dep + DEP_HI, hi);
     store64(dep + DEP_LO, lo);
-    vec_push(load64(s + SD_DEPENDS_ON), dep);
-    return s;
+    return vec_push_a(al, load64(s + SD_DEPENDS_ON), dep);
 }
 
 # Set the step_type (mirrors with_step_type). step_type is a Str. Returns s. (step.rs 208-211.)
@@ -466,14 +477,6 @@ fn step_result_set_error(r, error) {
 
 # --- JSON (de)serialization ---
 
-# Append "key":<json-value> into a json object value `obj`. key is a cstr; the value uses
-# bayan json_v constructors. Internal helpers keep step_to_json readable.
-
-# Build the id Str ("xxxxxxxx-...") for a step's id halves. Internal.
-fn _step_id_str(hi, lo) {
-    return uuid_to_str(hi, lo);
-}
-
 # Serialize a StepDef to a JSON object Str. Field set + order matches the Rust serde Serialize
 # of StepDef: id, name, description, timeout_ms, max_retries, retry_delay_ms, backoff,
 # rollbackable, step_type (skip if None), config (skip if None), condition (skip if None),
@@ -482,162 +485,160 @@ fn _step_id_str(hi, lo) {
 # sub_steps is an array of nested StepDef objects (recursive). (step.rs derive(Serialize) +
 # the #[serde(skip_serializing_if)] attributes on lines 129/132/136/145.)
 fn step_to_json(s) {
-    var o = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(o, str_from("id"),
-      bayan_json_v_str_new(_step_id_str(step_id_hi(s), step_id_lo(s))));
-    bayan_json_v_obj_set(o, str_from("name"), bayan_json_v_str_new(step_name(s)));
-    bayan_json_v_obj_set(o, str_from("description"),
-      bayan_json_v_str_new(step_description(s)));
-    bayan_json_v_obj_set(o, str_from("timeout_ms"),
-      bayan_json_v_int_new(step_timeout_ms(s)));
-    bayan_json_v_obj_set(o, str_from("max_retries"),
-      bayan_json_v_int_new(step_max_retries(s)));
-    bayan_json_v_obj_set(o, str_from("retry_delay_ms"),
-      bayan_json_v_int_new(step_retry_delay_ms(s)));
-    bayan_json_v_obj_set(o, str_from("backoff"),
-      bayan_json_v_str_new(str_from(step_backoff_name(step_backoff(s)))));
-    bayan_json_v_obj_set(o, str_from("rollbackable"),
-      bayan_json_v_bool_new(step_rollbackable(s)));
-    # step_type: skip_serializing_if = Option::is_none
-    if (step_step_type(s) != 0) {
-        bayan_json_v_obj_set(o, str_from("step_type"),
-          bayan_json_v_str_new(step_step_type(s)));
-    }
-    # config: skip_serializing_if = Option::is_none
-    if (step_config(s) != 0) {
-        bayan_json_v_obj_set(o, str_from("config"), step_config(s));
-    }
-    # condition: skip_serializing_if = Option::is_none
-    if (step_condition(s) != 0) {
-        bayan_json_v_obj_set(o, str_from("condition"),
-          bayan_json_v_str_new(step_condition(s)));
-    }
-    var deps = bayan_json_v_arr_new();
-    var n = step_depends_on_len(s);
-    var i = 0;
-    while (i < n) {
-        bayan_json_v_arr_push(deps,
-          bayan_json_v_str_new(_step_id_str(step_depends_on_hi(s, i),
-              step_depends_on_lo(s, i))));
-        i = i + 1;
-    }
-    bayan_json_v_obj_set(o, str_from("depends_on"), deps);
-    bayan_json_v_obj_set(o, str_from("trigger_mode"),
-      bayan_json_v_str_new(str_from(step_trigger_name(step_trigger_mode(s)))));
+    var v = _step_to_v_a(default_alloc(), s);
+    if (v == 0) { return 0; }
+    return _szal_json_build(v);
+}
+
+# The document that step_to_json prints, built through the Allocator `al`; 0 when refused.
+fn _step_to_v_a(al, s) {
+    var o = _sj_obj(al);
+    var id = _uuid_to_str_a(al, step_id_hi(s), step_id_lo(s));
+    if (o == 0 || id == 0) { return 0; }
+    var bad = _sj_set(al, o, "id", _sj_str(al, id));
+    bad = bad | _sj_set(al, o, "name", _sj_str(al, step_name(s)));
+    bad = bad | _sj_set(al, o, "description", _sj_str(al, step_description(s)));
+    bad = bad | _sj_set(al, o, "timeout_ms", _sj_int(al, step_timeout_ms(s)));
+    bad = bad | _sj_set(al, o, "max_retries", _sj_int(al, step_max_retries(s)));
+    bad = bad | _sj_set(al, o, "retry_delay_ms", _sj_int(al, step_retry_delay_ms(s)));
+    bad = bad | _sj_set(al, o, "backoff", _sj_cstr(al, step_backoff_name(step_backoff(s))));
+    bad = bad | _sj_set(al, o, "rollbackable", _sj_bool(al, step_rollbackable(s)));
+    # step_type / config / condition: skip_serializing_if = Option::is_none
+    if (step_step_type(s) != 0) { bad = bad | _sj_set(al, o, "step_type", _sj_str(al, step_step_type(s))); }
+    if (step_config(s) != 0) { bad = bad | _sj_set(al, o, "config", step_config(s)); }
+    if (step_condition(s) != 0) { bad = bad | _sj_set(al, o, "condition", _sj_str(al, step_condition(s))); }
+    var deps = _step_deps_v_a(al, s);
+    if (deps == 0) { return 0; }
+    bad = bad | _sj_set(al, o, "depends_on", deps);
+    bad = bad | _sj_set(al, o, "trigger_mode", _sj_cstr(al, step_trigger_name(step_trigger_mode(s))));
     # sub_steps: skip_serializing_if = Vec::is_empty
     var subn = step_sub_steps_len(s);
     if (subn != 0) {
-        var subs = bayan_json_v_arr_new();
+        var subs = _sj_arr(al);
         var j = 0;
         while (j < subn) {
-            bayan_json_v_arr_push(subs,
-              bayan_json_v_parse(step_to_json(step_sub_step_at(s, j))));
+            if (_sj_push(al, subs, _step_to_v_a(al, step_sub_step_at(s, j))) != 0) { return 0; }
             j = j + 1;
         }
-        bayan_json_v_obj_set(o, str_from("sub_steps"), subs);
+        bad = bad | _sj_set(al, o, "sub_steps", subs);
     }
-    bayan_json_v_obj_set(o, str_from("hardware"),
-      bayan_json_v_int_new(step_hardware(s)));
-    return _szal_json_build(o);
+    bad = bad | _sj_set(al, o, "hardware", _sj_int(al, step_hardware(s)));
+    if (bad != 0) { return 0; }
+    return o;
+}
+
+# The array of `s`'s dependencies as UUID strings, through `al`; 0 when refused.
+fn _step_deps_v_a(al, s) {
+    var deps = _sj_arr(al);
+    var n = step_depends_on_len(s);
+    var i = 0;
+    while (i < n) {
+        var id = _uuid_to_str_a(al, step_depends_on_hi(s, i), step_depends_on_lo(s, i));
+        if (id == 0 || _sj_push(al, deps, _sj_str(al, id)) != 0) { return 0; }
+        i = i + 1;
+    }
+    return deps;
 }
 
 # Build a StepDef from a parsed json_v object with serde-default semantics: every optional /
 # #[serde(default)] field falls back to the StepDef::new default rather than aborting. id parses
 # from the UUID string (malformed -> a fresh generated id, matching the spirit of always having
-# a valid StepId; documented in docs/development/parity-notes.md §3). Internal — step_from_json wraps the Str entry.
-fn _step_from_v(o) {
+# a valid StepId; documented in docs/development/parity-notes.md §3). Through the Allocator `al`; 0 when an
+# allocation is refused. Internal — step_from_json wraps the Str entry.
+fn _step_from_v_a(al, o) {
     if (o == 0) { return 0; }
-    var name_v = bayan_json_v_obj_get_by_cstr(o, "name");
-    var name = str_from("");
-    if (bayan_json_v_is_str(name_v) == 1) { name = bayan_json_v_str(name_v); }
-    var s = step_new(name);
-    if (s == 0) { return 0; }
+    var name_v = _sj_get(o, "name");
+    var name = 0;
+    if (bayan_json_v_is_str(name_v) == 1) { name = bayan_json_v_str(name_v); } else { name = str_from_a(al, ""); }
+    var s = _step_new_a(al, name);
+    if (s == 0 || name == 0) { return 0; }
     # id (parse the UUID string; malformed -> keep the fresh generated id)
-    var id_v = bayan_json_v_obj_get_by_cstr(o, "id");
+    var id_v = _sj_get(o, "id");
     if (bayan_json_v_is_str(id_v) == 1) {
-        var hi, lo = uuid_parse(str_cstr(bayan_json_v_str(id_v)));
+        var hi, lo = _uuid_parse_str(bayan_json_v_str(id_v));
         if (uuid_parse_ok(hi, lo) == 1) {
             store64(s + SD_ID_HI, hi);
             store64(s + SD_ID_LO, lo);
         }
     }
     # description (default "")
-    var desc_v = bayan_json_v_obj_get_by_cstr(o, "description");
+    var desc_v = _sj_get(o, "description");
     if (bayan_json_v_is_str(desc_v) == 1) {
         store64(s + SD_DESCRIPTION, bayan_json_v_str(desc_v));
     }
     # timeout_ms / max_retries / retry_delay_ms (defaults already set by step_new)
-    var to_v = bayan_json_v_obj_get_by_cstr(o, "timeout_ms");
+    var to_v = _sj_get(o, "timeout_ms");
     if (_szal_json_is_u64(to_v) == 1) {
         store64(s + SD_TIMEOUT_MS, _szal_json_int(to_v));
     }
-    var mr_v = bayan_json_v_obj_get_by_cstr(o, "max_retries");
+    var mr_v = _sj_get(o, "max_retries");
     if (_szal_json_is_u64(mr_v) == 1) {
         store64(s + SD_MAX_RETRIES, _szal_json_u32(mr_v));
     }
-    var rd_v = bayan_json_v_obj_get_by_cstr(o, "retry_delay_ms");
+    var rd_v = _sj_get(o, "retry_delay_ms");
     if (_szal_json_is_u64(rd_v) == 1) {
         store64(s + SD_RETRY_DELAY_MS, _szal_json_int(rd_v));
     }
     # backoff (#[serde(default)] -> Fixed when missing/unknown)
-    var bk_v = bayan_json_v_obj_get_by_cstr(o, "backoff");
+    var bk_v = _sj_get(o, "backoff");
     if (bayan_json_v_is_str(bk_v) == 1) {
         store64(s + SD_BACKOFF, step_backoff_from_name(bayan_json_v_str(bk_v)));
     }
     # rollbackable (default false)
-    var rb_v = bayan_json_v_obj_get_by_cstr(o, "rollbackable");
+    var rb_v = _sj_get(o, "rollbackable");
     if (bayan_json_v_is_bool(rb_v) == 1) {
         store64(s + SD_ROLLBACKABLE, bayan_json_v_bool(rb_v));
     }
     # step_type (Option -> None when missing)
-    var st_v = bayan_json_v_obj_get_by_cstr(o, "step_type");
+    var st_v = _sj_get(o, "step_type");
     if (bayan_json_v_is_str(st_v) == 1) {
         store64(s + SD_STEP_TYPE, bayan_json_v_str(st_v));
     }
     # config (Option -> None when missing; keep the json_v subtree as-is)
-    var cf_v = bayan_json_v_obj_get_by_cstr(o, "config");
+    var cf_v = _sj_get(o, "config");
     if (cf_v != 0) {
         store64(s + SD_CONFIG, cf_v);
     }
     # condition (Option -> None when missing)
-    var cn_v = bayan_json_v_obj_get_by_cstr(o, "condition");
+    var cn_v = _sj_get(o, "condition");
     if (bayan_json_v_is_str(cn_v) == 1) {
         store64(s + SD_CONDITION, bayan_json_v_str(cn_v));
     }
     # depends_on (array of UUID strings; default empty)
-    var dep_v = bayan_json_v_obj_get_by_cstr(o, "depends_on");
+    var dep_v = _sj_get(o, "depends_on");
     if (bayan_json_v_is_arr(dep_v) == 1) {
         var dn = bayan_json_v_arr_len(dep_v);
         var i = 0;
         while (i < dn) {
             var el = bayan_json_v_arr_get(dep_v, i);
             if (bayan_json_v_is_str(el) == 1) {
-                var dh, dl = uuid_parse(str_cstr(bayan_json_v_str(el)));
+                var dh, dl = _uuid_parse_str(bayan_json_v_str(el));
                 if (uuid_parse_ok(dh, dl) == 1) {
-                    step_depends_on_add(s, dh, dl);
+                    if (_step_dep_a(al, s, dh, dl) != 0) { return 0; }
                 }
             }
             i = i + 1;
         }
     }
     # trigger_mode (#[serde(default)] -> All when missing/unknown)
-    var tm_v = bayan_json_v_obj_get_by_cstr(o, "trigger_mode");
+    var tm_v = _sj_get(o, "trigger_mode");
     if (bayan_json_v_is_str(tm_v) == 1) {
         store64(s + SD_TRIGGER_MODE, step_trigger_from_name(bayan_json_v_str(tm_v)));
     }
     # sub_steps (#[serde(default)] -> empty when missing; recursive)
-    var ss_v = bayan_json_v_obj_get_by_cstr(o, "sub_steps");
+    var ss_v = _sj_get(o, "sub_steps");
     if (bayan_json_v_is_arr(ss_v) == 1) {
         var sn = bayan_json_v_arr_len(ss_v);
         var j = 0;
         while (j < sn) {
-            var sub = _step_from_v(bayan_json_v_arr_get(ss_v, j));
-            if (sub != 0) { step_with_sub_step(s, sub); }
+            var sub = _step_from_v_a(al, bayan_json_v_arr_get(ss_v, j));
+            if (sub == 0) { return 0; }
+            if (vec_push_a(al, load64(s + SD_SUB_STEPS), sub) != 0) { return 0; }
             j = j + 1;
         }
     }
     # hardware (#[serde(default)] -> REQ_NONE when missing)
-    var hw_v = bayan_json_v_obj_get_by_cstr(o, "hardware");
+    var hw_v = _sj_get(o, "hardware");
     if (_szal_json_is_int(hw_v) == 1) {
         store64(s + SD_HARDWARE, _szal_json_int(hw_v));
     }
@@ -649,7 +650,7 @@ fn _step_from_v(o) {
 fn step_from_json(json) {
     var o = _szal_json_parse(json);
     if (o == 0) { return 0; }
-    return _step_from_v(o);
+    return _step_from_v_a(default_alloc(), o);
 }
 
 # Serialize a StepResult to a JSON object Str. Field set + order matches the Rust serde
@@ -659,7 +660,7 @@ fn step_from_json(json) {
 fn step_result_to_json(r) {
     var o = bayan_json_v_obj_new();
     bayan_json_v_obj_set(o, str_from("step_id"),
-      bayan_json_v_str_new(_step_id_str(step_result_id_hi(r), step_result_id_lo(r))));
+      bayan_json_v_str_new(uuid_to_str(step_result_id_hi(r), step_result_id_lo(r))));
     bayan_json_v_obj_set(o, str_from("status"),
       bayan_json_v_str_new(str_from(step_status_serde_name(step_result_status(r)))));
     var out = step_result_output(r);
@@ -681,8 +682,8 @@ fn step_result_to_json(r) {
 # Build a StepResult from a parsed json_v object. Mirrors the StepResult serde Deserialize
 # (step.rs 247-255): step_id (UUID string), status (PascalCase serde name), output (json_v
 # subtree, Null when absent), duration_ms, attempts, error (Option<String>, None when null/
-# absent). Uses the port-wide lenient-deserializer convention (shared with _step_from_v /
-# _flow_from_v): every Rust-required field falls back to a default on missing/malformed input
+# absent). Uses the port-wide lenient-deserializer convention (shared with _step_from_v_a /
+# _flow_from_v_a): every Rust-required field falls back to a default on missing/malformed input
 # rather than erroring — missing/malformed id -> fresh StepId, missing status -> Pending,
 # missing output -> Null, missing duration/attempts -> 0. Unobservable for real round-trips
 # (step_result_to_json always emits every field); see docs/development/parity-notes.md §3.

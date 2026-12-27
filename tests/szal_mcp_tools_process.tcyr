@@ -304,7 +304,7 @@ fn t_exec_cwd() {
     return 0;
 }
 
-# _proc_run_posix of `full` with no arguments: its result record.
+# _proc_posix of `full` with no arguments: its result record.
 fn _run_full(full) {
     var res = alloc(40);
     store64(res, 0);
@@ -314,7 +314,7 @@ fn _run_full(full) {
     store64(res + 32, 0);
     var argv = vec_new();
     vec_push(argv, full);
-    return _proc_run_posix(full, argv, 0, res);
+    return _proc_posix(default_alloc(), full, argv, 0, 60000, res);
 }
 
 # A file the kernel does not run is reported as that, not as a program that exited with 127.
@@ -575,6 +575,232 @@ fn t_unknown_status() {
     return 0;
 }
 
+# --- a program that runs out of time (2.4.1) ---
+
+# 1 when no process `pid` is left, or a zombie that nobody has reaped yet; it may take a moment to go.
+fn _gone(pid) { return _gone_within(pid, 200); }
+fn _gone_within(pid, tries) {
+    while (tries > 0) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "/proc/");
+        str_builder_add_int(sb, pid);
+        str_builder_add_cstr(sb, "/stat");
+        var buf[256];
+        var n = file_read_all(str_cstr(str_builder_build(sb)), &buf, 255);
+        if (n <= 0) { return 1; }
+        store8(&buf + n, 0);
+        if (strstr(&buf, ") Z") >= 0) { return 1; }
+        sleep_ms(10);
+        tries = tries - 1;
+    }
+    return 0;
+}
+
+# `sh -c script` with a limit of `ms` milliseconds; how long it took is in _took.
+var _took = 0;
+fn _sh_for(ms, script) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"timeout_ms\": ");
+    str_builder_add_int(sb, ms);
+    str_builder_add_cstr(sb, ", \"command\": \"sh\", \"args\": [\"-c\", \"");
+    str_builder_add_cstr(sb, script);
+    str_builder_add_cstr(sb, "\"]}");
+    var t0 = clock_now_ms();
+    var r = _call(&_exec_handler, str_cstr(str_builder_build(sb)));
+    _took = clock_now_ms() - t0;
+    return r;
+}
+# `r` is the timeout error, for `ms` milliseconds, with what the program wrote on stdout.
+fn _late(r, words, out, msg) {
+    var tail = "\"isError\":true,\"_meta\":{\"error_code\":\"timeout\",\"retryable\":true}}";
+    assert(str_ends_with(r, str_from(tail)), msg);
+    var o = bayan_json_v_parse(_result_text(r));
+    assert(str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(o, "error")), words), words);
+    assert_eq(_exec_code(r), 0 - 1, "its exit code is -1");
+    assert_eq(_exec_ok(r), 0, "and it is no success");
+    assert(_took < 3000, "and it was not waited for");
+    if (out != 0) { assert(str_eq_cstr(_exec_out(r), out), "what it had written is kept"); }
+    return 0;
+}
+
+# Through 2.4.0 the time limit was not looked at: this took 6 seconds and was a success.
+fn t_time_exec() {
+    var r = _sh_for(200, "echo begun; echo err >&2; sleep 6; echo never");
+    _late(r, "command timed out after 200ms", "begun\n", "a program that takes too long is an error");
+    assert(str_eq_cstr(_exec_err(r), "err\n"), "both streams of it");
+    assert(_took >= 200, "at its limit and not before");
+    _late(_sh_for(0, "echo x"), "command timed out after 0ms", "", "no time at all");
+    _late(_sh_for(150, "trap '' TERM INT HUP; while :; do sleep 0.01; done"), "command timed out after 150ms", "",
+      "one that ignores the signals it can");
+    _late(_sh_for(150, "kill -STOP $$"), "command timed out after 150ms", "", "one that has stopped itself");
+    _late(_sh_for(150, "exec >&- 2>&-; while :; do sleep 0.01; done"), "command timed out after 150ms", "",
+      "one that goes on after it has closed its streams");
+    r = _sh_for(300, "while :; do echo xx; sleep 0.01; done");
+    _late(r, "command timed out after 300ms", 0, "one that never stops writing");
+    assert(str_len(_exec_out(r)) >= 6, "and what it wrote is there");
+    # Its streams are cut at 64 KiB, and it goes on all the same.
+    r = _sh_for(400, "trap '' PIPE; while :; do echo 1234567890123456789012345678901234567890; done 2>/dev/null");
+    _late(r, "command timed out after 400ms", 0, "one that writes past what is kept");
+    assert_eq(str_len(_exec_out(r)), 65536, "of which 64 KiB are");
+    return 0;
+}
+
+# One that ends in time is as it was, at once and with its own exit code.
+fn t_time_enough() {
+    var r = _sh_for(600000, "echo done; exit 4");
+    assert_eq(_exec_code(r), 4, "ten minutes are allowed");
+    assert(_took < 3000, "and not waited for");
+    r = _sh_for(5000, "sleep 0.2; echo late");
+    assert(str_eq_cstr(_exec_out(r), "late\n") && _took < 4000, "a program with time left is waited for");
+    r = _sh_for(600001, "echo x");
+    assert(str_eq_cstr(_result_text(r), "timeout_ms must be at most 600000"), "more is a validation error");
+    assert(str_contains(r, str_from("\"error_code\":\"validation\",\"retryable\":false")), "not to be tried again");
+    r = _call(&_exec_handler, "{\"command\": \"echo\", \"timeout_ms\": 18446744073709551615}");
+    assert(str_eq_cstr(_result_text(r), "timeout_ms must be at most 600000"), "a u64 past i64 too");
+    # Rust's default, and what a negative number or no number counts as.
+    var ms = 0;
+    var o = bayan_json_v_parse(str_from("{\"a\": -1, \"b\": \"5\", \"c\": 7}"));
+    assert_eq(DEFAULT_EXEC_TIMEOUT_MS, 30000, "30 seconds");
+    _ans_time_arg(o, "none", DEFAULT_EXEC_TIMEOUT_MS, 60000, &ms);
+    assert_eq(ms, 30000, "without a limit");
+    _ans_time_arg(o, "a", DEFAULT_EXEC_TIMEOUT_MS, 60000, &ms);
+    assert_eq(ms, 30000, "with -1");
+    _ans_time_arg(o, "b", DEFAULT_EXEC_TIMEOUT_MS, 60000, &ms);
+    assert_eq(ms, 30000, "with a string");
+    assert_eq(_ans_time_arg(o, "c", DEFAULT_EXEC_TIMEOUT_MS, 60000, &ms), 0, "a number is no error");
+    assert_eq(ms, 7, "and is taken");
+    return 0;
+}
+
+# The program ends together with what it started: a child, one in a session of its own, one that a child left
+# behind, and a grandchild. Each writes its process id first.
+fn t_time_tree() {
+    var r = _sh_for(500, "sleep 60 & echo $!; setsid sleep 61 & echo $!; (sleep 62 & echo $!); " +
+      "(sh -c 'sleep 63 & echo $!; wait' & wait) ; wait");
+    _late(r, "command timed out after 500ms", 0, "a program with others below it");
+    var pids = str_split(_exec_out(r), 10);
+    assert_eq(vec_len(pids), 5, "four of them, and the end of the text");
+    var i = 0;
+    while (i < 4) {
+        var pid = str_to_int(vec_get(pids, i));
+        assert(pid > 1 && _gone(pid) == 1, "each is gone");
+        i = i + 1;
+    }
+    # The program has ended, and one it started holds its stream open.
+    r = _sh_for(300, "sleep 60 & echo $!");
+    _late(r, "command timed out after 300ms", 0, "a stream that stays open");
+    assert_eq(_gone(str_to_int(_proc_trim_end(default_alloc(), _exec_out(r)))), 1, "by one that is gone now");
+    return 0;
+}
+
+# A program that starts others as fast as it can, each in a session of its own, until it is ended: none is
+# left. `sleep 64.<number of the suite>` is what they run, and what is looked for in /proc.
+fn _script_with_pid(before, after) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, before);
+    str_builder_add_int(sb, sys_getpid());
+    str_builder_add_cstr(sb, after);
+    return str_cstr(str_builder_build(sb));
+}
+fn t_time_flood() {
+    var i = 0;
+    while (i < 8) {
+        var r = _sh_for(100, _script_with_pid("while :; do setsid sleep 64.", " & echo $!; done"));
+        assert(vec_len(str_split(_exec_out(r), 10)) > 5, "a program that goes on starting others");
+        i = i + 1;
+    }
+    sleep_ms(50);
+    var left = _sh(_script_with_pid("grep -l 64[.]", " /proc/[0-9]*/cmdline 2>/dev/null | wc -l"));
+    assert_eq(str_to_int(_proc_trim_end(default_alloc(), _exec_out(left))), 0, "none of them is left");
+    return 0;
+}
+
+# A number that is no child of the host's any more may be anybody's: only the group with that number is ended.
+# Here it is the number of a grandchild, which is in the group of the suite.
+fn t_time_end_other() {
+    var fds[8];
+    sys_pipe(&fds);
+    var pid = sys_fork();
+    if (pid == 0) {
+        var other = sys_fork();
+        if (other == 0) { sleep_ms(20000); sys_exit_group(0); }
+        var number[8];
+        store64(&number, other);
+        sys_write(load32(&fds + 4), &number, 8);
+        sleep_ms(20000);
+        sys_exit_group(0);
+    }
+    var told[8];
+    sys_read(load32(&fds), &told, 8);
+    _proc_end(default_alloc(), load64(&told));
+    assert_eq(_gone_within(load64(&told), 10), 0, "it runs on");
+    sys_kill(load64(&told), SIGKILL);
+    sys_kill(pid, SIGKILL);
+    sys_waitpid(pid, &told, 0);
+    sys_close(load32(&fds));
+    sys_close(load32(&fds + 4));
+    return 0;
+}
+
+# Nothing of a program that was ended stays with the host: no descriptor and no child. It is so in a host that
+# ignores SIGCHLD, where a second process waits for the program.
+fn t_time_leaves() {
+    var before = _open_here();
+    var i = 0;
+    while (i < 5) {
+        _sh_for(30, "sleep 5");
+        _sh_for(30, "exec >&- 2>&-; sleep 5");
+        i = i + 1;
+    }
+    signal_ignore(SIGCHLD);
+    _late(_sh_for(200, "echo here; sleep 5"), "command timed out after 200ms", "here\n", "in such a host");
+    _late(_sh_for(200, "exec >&- 2>&-; sleep 5"), "command timed out after 200ms", "", "with closed streams");
+    assert_eq(_exec_code(_sh_for(5000, "exit 3")), 3, "one that ends in time has its exit code");
+    signal_default(SIGCHLD);
+    assert_eq(_open_here(), before, "no descriptor is left open");
+    assert_eq(sys_waitpid(0 - 1, 0, 1), 0 - 10, "and no child");
+    return 0;
+}
+
+# Where the kernel has no pidfd (Linux before 5.3) the end is looked for again and again: a child that ends
+# after 30 ms, seen by either way, and one that does not end in time. The end of a pidfd is taken away with a
+# descriptor limit that leaves none to open.
+fn _wait_without_pidfd() {
+    _proc_close_from(3);
+    #ifdef CYRIUS_ARCH_X86
+    _set_nofile(3);
+    #endif
+    return _waits();
+}
+fn _waits() {
+    var pid = sys_fork();
+    if (pid == 0) { sleep_ms(30); sys_exit_group(9); }
+    var status = 0;
+    if (_proc_reap_until(pid, clock_now_ns() + 5000000, &status) != 0) { return 1; }
+    if (_proc_reap_until(pid, clock_now_ns() + 5000000000, &status) != 1) { return 2; }
+    if (WEXITSTATUS(status) != 9) { return 3; }
+    if (_proc_reap_until(pid, clock_now_ns() + 5000000000, &status) != 1) { return 4; }
+    if (status != 0 - 1) { return 5; }
+    return 0;
+}
+fn t_time_reap() {
+    assert_eq(_forked(&_waits), 0, "with a pidfd");
+    assert_eq(_forked(&_wait_without_pidfd), 0, "without one");
+    return 0;
+}
+
+# The program is in a session of its own, without a terminal to ask at.
+fn t_child_session() {
+    var r = _sh("cat /proc/$$/stat; echo $$");
+    var lines = str_split(_exec_out(r), 10);
+    var fields = str_split(vec_get(lines, 0), 32);
+    # pid (comm) state ppid pgrp session tty_nr
+    assert(str_eq(vec_get(fields, 4), vec_get(lines, 1)), "its process group is its own");
+    assert(str_eq(vec_get(fields, 5), vec_get(lines, 1)), "and so is its session");
+    assert(str_eq_cstr(vec_get(fields, 6), "0"), "without a terminal");
+    return 0;
+}
+
 # --- output past the pipe ---
 
 # A program that writes for ever is cut at 64 KiB. The SIGPIPE that ends it is szal's doing, so it is
@@ -605,6 +831,10 @@ fn t_exec_both_streams() {
     assert_eq(str_len(_exec_out(r)), 65000, "65,000 bytes of stdout");
     assert_eq(str_len(_exec_err(r)), 65535, "65,535 bytes of stderr");
     assert_eq(_exec_code(r), 5, "and the exit code");
+    # A byte now and a byte then, on either stream.
+    r = _sh("printf a; sleep 0.05; printf b; sleep 0.05; printf c >&2; sleep 0.05; printf d >&2; sleep 0.05; printf e");
+    assert(str_eq_cstr(_exec_out(r), "abe"), "one byte is not the end of stdout");
+    assert(str_eq_cstr(_exec_err(r), "cd"), "nor of stderr");
     return 0;
 }
 
@@ -725,6 +955,16 @@ fn main() {
     t_exec_both_streams();
     t_exec_utf8();
     t_interrupted();
+
+    test_group("a program that runs out of time");
+    t_child_session();
+    t_time_exec();
+    t_time_enough();
+    t_time_tree();
+    t_time_flood();
+    t_time_end_other();
+    t_time_leaves();
+    t_time_reap();
     _watchdog(0);
 
     test_group("szal_pid");

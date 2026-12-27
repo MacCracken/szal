@@ -58,7 +58,7 @@ clamp only fires on pathological `base`/`attempt`. Consequence of §1. See `src/
 
 ## 3. Lenient serde-default deserializers (`_*_from_v` helpers)
 
-**What:** the JSON deserializers — `_step_from_v` / `step_from_json`, `_flow_from_v` /
+**What:** the JSON deserializers — `_step_from_v_a` / `step_from_json`, `_flow_from_v_a` /
 `flow_from_json`, `_step_result_from_v` / `step_result_from_json`, `_flow_result_from_v` /
 `flow_result_from_json` — apply **serde-default semantics to every field**: a missing or
 type-mismatched field falls back to its zero/default value (`""`, empty vec, `0`, `false`,
@@ -78,8 +78,8 @@ fields unconditionally (the structs derive `Serialize` with no skip attrs except
 produces. Confirmed intentional in `docs/development/port-plan.md` §4 (step "serde-default
 semantics: missing backoff/trigger_mode/sub_steps must default, not fail").
 
-**Where:** `src/step.cyr` (`_step_from_v`, `_step_result_from_v`), `src/flow.cyr`
-(`_flow_from_v`), `src/engine_result.cyr` (`_flow_result_from_v`).
+**Where:** `src/step.cyr` (`_step_from_v_a`, `_step_result_from_v`), `src/flow.cyr`
+(`_flow_from_v_a`), `src/engine_result.cyr` (`_flow_result_from_v`).
 
 ## 4. Timestamp precision: epoch-ns `i64` internal, second-precision ISO-8601 at boundaries
 
@@ -257,6 +257,8 @@ verdict (which steps pass/fail) is identical for every requirement szal can repr
 
 **Status at 2.4.0:** both are errors in the port too: `base64 decode error: <reason>` and `decoded bytes
 are not valid UTF-8`, with the same code. The reason is bayan's text, not the base64 crate's.
+(2.4.0 left bayan's own `base64: ` in front of it, so an answer began `base64 decode error: base64: `; 2.4.1
+does not.)
 
 Through 2.3.3 neither branch existed. This note said that malformed input gave "a possibly garbage
 success result"; since bayan's decoder answers 0 for such input, the tool read address 0 instead and
@@ -268,12 +270,12 @@ UTF-8 were returned as they were.
 ## 13. sha256 file hashing capped at 1 MiB (`mcp_tools_hash.cyr`, szal_sha256)
 
 **What:** Rust's `szal_sha256` with a `file` arg reads the whole file uncapped (`tokio::fs::read`).
-The port reads through a single fixed `HASH_FILE_CAP` (1 MiB) buffer via `file_read_all`.
+The port reads `HASH_FILE_CAP` bytes of it at most, 1 MiB.
 
 **Divergence:** a file larger than 1 MiB hashes only its first 1 MiB (rather than the full contents).
 String hashing (`input`) is unaffected and exact; the Rust `sha256_file` test uses a 12-byte file.
 
-**Why accepted:** a fixed buffer is the simplest correct read in Cyrius (no streaming digest wired
+**Why accepted:** one read is the simplest correct way (no streaming digest wired
 yet) and a 1 MiB cap matches szal's file-tool read-cap security posture. Streaming the digest
 (`sha256_init`/`_update` over chunks) to remove the cap is a roadmap follow-up. See
 `src/mcp_tools_hash.cyr`.
@@ -319,14 +321,14 @@ independent objects, INT≠FLOAT like serde — so diff parity is exact.) See `s
 
 ## 16. szal_wc file counting capped at 1 MiB (`mcp_tools_template.cyr`)
 
-**What:** `szal_wc` with a `file` arg reads through a fixed `WC_FILE_CAP` (1 MiB) buffer; Rust reads
+**What:** `szal_wc` with a `file` arg reads `WC_FILE_CAP` bytes of it at most, 1 MiB; Rust reads
 the file uncapped (`tokio::fs::read_to_string`). Same shape as the sha256 file cap (§13).
 
 **Divergence:** files over 1 MiB are counted only up to the first 1 MiB. Text-field counting
 (lines/words/chars/bytes) is exact — `lines` via `.lines()` semantics (trailing newline adds no empty
 line), `words` via whitespace runs, `chars` via UTF-8 leading-byte count, `bytes` via length.
 
-**Why accepted:** same rationale as §13 (fixed buffer + read-cap posture). See `src/mcp_tools_template.cyr`.
+**Why accepted:** same rationale as §13 (one read + read-cap posture). See `src/mcp_tools_template.cyr`.
 
 ---
 
@@ -373,7 +375,7 @@ omits it identically.
 
 **What:** Rust's `szal_flow_create` deserializes each element of the `steps` array via
 `serde_json::from_value::<StepDef>` and returns `McpErrorCode::Validation` ("invalid step: …") on a
-malformed element. The port uses step.cyr's `_step_from_v`, which is serde-default lenient (missing
+malformed element. The port uses step.cyr's `_step_from_v_a`, which is serde-default lenient (missing
 fields default rather than erroring — parity-notes §3).
 
 **Divergence:** the "invalid step" error branch is effectively unreachable in the port; a structurally
@@ -423,16 +425,22 @@ stdlib's `sys_fstatat` and `STAT_*` offsets on Linux and `sys_stat` / `sys_lstat
 
 ---
 
-## 22. exec: timeout not enforced + 64 KiB output cap + minimal environment (`mcp_tools_process.cyr`)
+## 22. exec: what a timeout ends + 64 KiB output cap + minimal environment (`mcp_tools_process.cyr`)
 
 **What:** Rust's `szal_exec` uses `tokio::process` + `tokio::time::timeout` — async spawn with a real
 timeout and concurrent stdout/stderr draining. The port forks/execs directly (no shell, PATH resolved
 manually via `getenv("PATH")` + `access(X_OK)`) and reads both pipes side by side with `poll`.
 
 **Divergences (security posture preserved — no shell, `..`/`/` rejected, cwd validated):**
-1. **`timeout_ms` is accepted but NOT enforced** — the command runs to completion, and the
-   `McpErrorCode::Timeout` branch is unreachable. Nothing in the language stands in the way: the drain
-   loop polls, and a deadline there plus a kill would do it.
+1. **`timeout_ms` is enforced from 2.4.1**, with Rust's default of 30,000 and Rust's words, `command timed out
+   after <n>ms`, and code, `timeout`. (Through 2.4.0 it was read and not looked at: a program ran for as long as
+   it liked.) Three things are the port's own:
+   - Rust drops the future and leaves the program running. The port kills it, with every process of its group and
+     every descendant that `/proc` shows. So that this group is not the host's, the program gets a session of its
+     own (`setsid`), and has no terminal to ask at. On agnos `kill#16` ends the tree.
+   - Rust's answer is that sentence alone. The port's is the object of any other run with it as `error`:
+     `exit_code` -1, `success` false, and in `stdout` and `stderr` what was written until then.
+   - More than 600,000 is refused (§28). Rust takes any u64.
 2. **Output is kept up to 64 KiB per stream.** A stream that reaches that is closed, so a program that goes
    on writing gets SIGPIPE, as from `| head`; one that ends by it after a cut counts as exit code 0. Rust
    keeps all of it. (Through 2.3.3 stderr was read only after stdout had ended: a program that filled the
@@ -468,13 +476,15 @@ and `reqwest`-free curl-via-`tokio::process` for HTTP. The port:
    its first-column IPs, deduped. Matches Rust's results for `localhost`/invalid (the tested cases).
 2. **`szal_port_check` connects to a dotted-quad host only** (no hostname resolution); the default
    `127.0.0.1` and explicit IPs work, a hostname yields `open:false`. The connect timeout IS enforced
-   (`net_connect_nb` poll-based).
+   (`net_connect_nb` poll-based). `timeout_ms` is 600,000 at most (§28).
 3. **`szal_url_encode`** is exact. From 2.4.0 decode refuses bytes that are not UTF-8 (`decoded bytes are
    not valid UTF-8`), as Rust's `from_utf8` branch does; through 2.3.3 it returned them.
-4. **HTTP curl exec** inherits the §22 process limits (timeout via `--max-time` rather than an async
-   guard). An answer past 64 KiB, headers included, is cut there, and its status is then read from its first
-   line (the interim one, where a server sends a 103 first); where the status that curl adds at the end is in the
-   64 KiB, or a part of it, it is not left in the body. (A body that is cut just after a line break of its own, or after one and up to three digits, loses these as well.)
+4. **HTTP curl exec** inherits the §22 process limits. The timeout is curl's `--max-time`, as in Rust; a curl that
+   still runs two seconds later is killed (`curl timed out after <n>s`). `timeout_secs` is 600 at most (§28),
+   and 0, which is "no limit" to curl and so in Rust, counts as 600. An answer past 64 KiB, headers included, is
+   cut there, and its status is then read from its first line (the interim one, where a server sends a 103 first);
+   where the status that curl adds at the end is in the 64 KiB, or a part of it, it is not left in the body. (A
+   body that is cut just after a line break of its own, or after one and up to three digits, loses these as well.)
    What comes of curl's answer is otherwise Rust's from 2.4.0. Through 2.3.3 the port did not take the CR from the
    header lines, so it never saw where they end: the body was in `headers`, and `body` was empty unless the body had
    an empty line. A curl that failed was a success with `status_code` 0; it is `curl failed: <what
@@ -550,7 +560,16 @@ test-invisible, and do not change any validation verdict or security check — t
    exit code `-1` and `success: false`, as Rust's `status.code()` gives. Through 2.3.3 it was 0 and
    `success: true` (`(status >> 8) & 0xFF` with no check how the child ended).
 
-**Why accepted:** none affect a tested assertion, a validation outcome, or a security boundary; the
+4. **A `path` that is no git repository** (`mcp_tools_git.cyr`): `szal_git_status` and `szal_git_branch` are an
+   error with git's words from 2.4.1 (`fatal: not a git repository …`, `io_error`), as `szal_git_log` and
+   `szal_git_blame` always were. Rust reads a failed `git status` as an empty one, so the answer there is
+   `"clean": true` with no branch, and an empty list of branches; so did the port through 2.4.0.
+5. **An empty `search` or `delimiter`** (`mcp_tools_template.cyr`; written down at 2.4.1, and so since the port): to
+   `szal_text_replace` it is found nowhere, so the text comes back as it is, and to `szal_text_split` the text is
+   one part. Rust finds an empty string at each character: `abc` with `y` for it is `yaybycy`, and its parts are
+   `["", "a", "b", "c", ""]`.
+
+**Why accepted:** none affect a tested assertion or a security boundary, and but for the last two no verdict; the
 divergent text is the wording of a foreign parser/OS error. The audit
 found **zero security gaps** against Rust (SSRF blocklist, no-shell exec, `..`/`/` rejection, `validate_git_ref`,
 CR/LF header rejection, validate_path-on-every-file-op all confirmed exact; it passed over what
@@ -641,7 +660,8 @@ name for it, and on x86_64 that name has the same number: `sys_getpid` 39, `sys_
 **On agnos:**
 1. **`szal_exec`** starts the program from disk through `spawn_path#43` (`SPAWN_F_ARGV` +
    `SPAWN_F_CLEANFD`), its fd 1 and 2 on two pipes (`exec_redirect#62`), both read without blocking,
-   in turn, to EOF, then reaped (`WAIT_BLOCK`). Same result shape as Linux.
+   in turn, to EOF, then reaped. When `timeout_ms` is over, `kill#16` ends the program and what it started
+   (2.4.1; §22). Same result shape as Linux.
    - argv[0] is the full path, which the kernel opens; Linux passes the bare name.
    - PATH is searched with a stat in place of `access(X_OK)`, since agnos's `sys_access` answers -1
      for every path and agnos has no permission bits.
@@ -674,9 +694,9 @@ name for it, and on x86_64 that name has the same number: `sys_getpid` 39, `sys_
      keeps the refusal: `/` confines nothing, and agnos starts its services there.
    - On an older kernel there is no working directory to ask for, and they are refused as before.
 
-**Why accepted:** a new target, not a departure from Rust on one Rust had. Every agnos answer is
-either Rust's or a refusal. Verified on agnos 1.57.19 (2.3.3) and 1.58.2 (2.4.0) under
-QEMU by `scripts/agnos-smoke.sh` (`tests/agnos/szal_agnos.cyr`). CI compiles the bundle for agnos.
+**Why accepted:** a new target, not a departure from Rust on one Rust had. Every agnos answer is either
+Rust's or a refusal. Verified on agnos 1.57.19 (2.3.3), 1.58.2 (2.4.0) and 1.58.4 (2.4.1) under QEMU by
+`scripts/agnos-smoke.sh` (`tests/agnos/szal_agnos.cyr`). CI compiles the bundle for agnos.
 The issue: [`issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md`](issues/archive/2026-11-11-szal-mcp-does-not-build-for-agnos.md).
 
 ## 27. Paths: a symlink is followed wherever it leads (`mcp.cyr`, szal_validate_path)
@@ -713,6 +733,38 @@ A recursive `szal_dir_list` does not enter a link it comes across, in either.
 stops a path that names a place outside; it does not stop a link somebody has put inside, and `szal_exec`
 can put one there. Whether to resolve links (a walk over the components with `sys_readlink`) is an open
 decision in the [roadmap](roadmap.md) ("`validate_path` symlink semantics").
+
+## 28. Limits on what one call may take (`bounds.cyr`, every tool; from szal 2.4.1)
+
+**What:** a tool runs in its host's process, on its host's thread. Rust's szal bounds what a tool reads and lists
+(the 10,000 directory entries, 100 commits, 256 random bytes, …), and leaves the rest to the allocator, which
+ends the process, and to tokio. The port has these as well, each an error of the tool. The names, the numbers and
+the errors are in [`../guides/limits.md`](../guides/limits.md).
+
+**Divergences:** where the port says no, and Rust answers or dies.
+1. **An answer longer than 16 MiB** (`the answer would be longer than 16777216 bytes`). Its length is counted before
+   it is written, or, for a template, while it is filled in: a document of 2 MB can print to 252 MB, and a text of 1 MB with 1 MB for each of its letters is
+   a terabyte.
+2. **A call that needs more than 512 MiB of memory**, and one that the system refuses memory (`out of memory`,
+   where Rust aborts).
+3. **More than 256 parentheses open at once** in `szal_math_eval` and in a step's `condition`, where `!` counts too.
+   Rust's evaluators recurse as well, once for each, and a long enough row of `(` ends its process. The operands of
+   a chain of `||` or `&&` are no nesting here.
+4. **More than 10,000 steps** in the JSON of a flow or a step, sub-steps counted.
+5. **A time limit of more than ten minutes** for `szal_exec`, `szal_port_check` and `szal_http`, and two minutes for
+   `git`, `which` and `getent`, which Rust waits for without one.
+6. **A named pipe, a device or a socket where a file is expected** (`szal_file_read`, `szal_file_write`,
+   `szal_sha256`, `szal_wc`): `failed to read <path>` or `failed to write <path>`. The port looks at the path before
+   it opens it. Rust opens it, which waits until somebody opens the other end, on a thread of tokio's pool.
+
+**What did not change:** the verdicts of `flow_validate`. It peels steps off (Kahn) where Rust walks depth first, so
+that a chain of steps takes no stack. Both say whether there is a cycle and name the flow, not the steps on it; a
+dependency on an unknown step is reported after a cycle; and of two steps with one id the later one's dependencies
+count, as in Rust's `HashMap`.
+
+**Why accepted:** a call that ends the process it runs in ends every other caller's work with it. Each limit is far
+past what a workflow, a formula or a page of text needs. The suites are `tests/szal_bounds.tcyr`,
+`tests/szal_tool_limits.tcyr` and `tests/szal_tool_refused.tcyr`.
 
 ---
 

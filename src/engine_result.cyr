@@ -134,7 +134,7 @@ fn flow_result_to_json(fr) {
 # Build a FlowResult from a parsed json_v object with serde-default semantics: every field
 # falls back to its zero value rather than aborting (flow_name "", empty steps, durations 0,
 # success/rolled_back false). This is the port-wide lenient-deserializer convention shared with
-# _step_from_v / _flow_from_v / _step_result_from_v — Rust serde would error on a missing
+# _step_from_v_a / _flow_from_v_a / _step_result_from_v — Rust serde would error on a missing
 # required field; the port defaults instead. Unobservable for real round-trips (flow_result_to_json
 # always emits every field); see docs/development/parity-notes.md §3. Internal;
 # flow_result_from_json wraps the Str entry. Returns 0 on OOM.

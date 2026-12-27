@@ -20,7 +20,7 @@
 #     alloc(33) buffer. Returns 0 on OOM.
 #
 # Usage: include "src/md5.cyr"
-# Requires: lib/alloc.cyr (alloc + alloc_init before md5/md5_hex), lib/string.cyr (memset/memcpy).
+# Requires: lib/string.cyr (memset/memcpy), and lib/alloc.cyr (alloc_init before md5_hex; md5 takes no memory).
 # Naming: md5_ / _md5_ prefixed to stay collision-free with vendored surfaces.
 
 # RFC 1321 §3.4 — per-round left-rotate amounts (s table), 4 rounds x 4 distinct shifts.
@@ -161,7 +161,7 @@ fn _md5_rotl32(x, n): i64 {
 }
 
 # Compute the RFC 1321 MD5 digest of `data[0..len)`. Writes 16 little-endian digest bytes to
-# `out16` (caller-allocated). Returns 0, or returns 1 on OOM (no bytes written).
+# `out16` (caller-allocated). Allocates nothing. Returns 0.
 # NOT collision-resistant — see module header.
 fn md5(data, len, out16): i64 {
     _md5_tables_init();
@@ -174,41 +174,35 @@ fn md5(data, len, out16): i64 {
     var d0 = 0x10325476;
 
     # RFC 1321 §3.1 — padding: append 0x80, zero-pad so length is congruent to 56 (mod 64),
-    # then append the 64-bit LITTLE-ENDIAN message length in bits.
-    var msg_len = len + 1 + 8;
-    var pad_len = 64 - (msg_len % 64);
-    if (pad_len == 64) { pad_len = 0; }
-    var total = len + 1 + pad_len + 8;
-    var buf = alloc(total);
-    if (buf == 0) { return 1; }
-    memset(buf, 0, total);
-    memcpy(buf, data, len);
-    store8(buf + len, 0x80);
-    var bit_len = len * 8;
-    # Little-endian 64-bit bit length in the final 8 bytes.
-    store8(buf + total - 8, bit_len & 0xFF);
-    store8(buf + total - 7, (bit_len >> 8) & 0xFF);
-    store8(buf + total - 6, (bit_len >> 16) & 0xFF);
-    store8(buf + total - 5, (bit_len >> 24) & 0xFF);
-    store8(buf + total - 4, (bit_len >> 32) & 0xFF);
-    store8(buf + total - 3, (bit_len >> 40) & 0xFF);
-    store8(buf + total - 2, (bit_len >> 48) & 0xFF);
-    store8(buf + total - 1, (bit_len >> 56) & 0xFF);
+    # then append the 64-bit LITTLE-ENDIAN message length in bits. The padded end, one block or two, is
+    # on the stack; the blocks before it are read where they stand, so a long input is not copied.
+    var tail[128];
+    memset(&tail, 0, 128);
+    var whole = len - len % 64;
+    var rest = len - whole;
+    if (rest > 0) { memcpy(&tail, data + whole, rest); }
+    store8(&tail + rest, 0x80);
+    var tail_len = 64;
+    if (rest >= 56) { tail_len = 128; }
+    store64(&tail + tail_len - 8, len * 8);
 
     # Message words M[0..15] for the current block; each slot is 8 bytes apart to use native
     # 64-bit load/store (32-bit value in the low word).
-    var m = alloc(16 * 8);
-    if (m == 0) { return 1; }
+    var words[128];
+    var m = &words;
 
+    var total = whole + tail_len;
     var chunk_off = 0;
     while (chunk_off < total) {
+        var block = data + chunk_off;
+        if (chunk_off >= whole) { block = &tail + chunk_off - whole; }
         # RFC 1321 §3.4 — decode the 16 LITTLE-ENDIAN 32-bit words of this block.
         var i = 0;
         while (i < 16) {
-            var b0w = load8(buf + chunk_off + i * 4);
-            var b1w = load8(buf + chunk_off + i * 4 + 1);
-            var b2w = load8(buf + chunk_off + i * 4 + 2);
-            var b3w = load8(buf + chunk_off + i * 4 + 3);
+            var b0w = load8(block + i * 4);
+            var b1w = load8(block + i * 4 + 1);
+            var b2w = load8(block + i * 4 + 2);
+            var b3w = load8(block + i * 4 + 3);
             store64(m + i * 8, b0w | (b1w << 8) | (b2w << 16) | (b3w << 24));
             i = i + 1;
         }
@@ -283,15 +277,13 @@ fn _md5_hex_digit(v): i64 {
 # Compute MD5 of `data[0..len)` and return 32 lowercase hex chars as a NUL-terminated cstr.
 # Allocated per-call (alloc(33)); returns 0 on OOM. Matches the Rust szal_md5 tool's hex output.
 fn md5_hex(data, len): i64 {
-    var digest = alloc(16);
-    if (digest == 0) { return 0; }
-    var rc = md5(data, len, digest);
-    if (rc != 0) { return 0; }
+    var digest[16];
+    md5(data, len, &digest);
     var out = alloc(33);
     if (out == 0) { return 0; }
     var i = 0;
     while (i < 16) {
-        var byte = load8(digest + i);
+        var byte = load8(&digest + i);
         store8(out + i * 2, _md5_hex_digit((byte >> 4) & 0xF));
         store8(out + i * 2 + 1, _md5_hex_digit(byte & 0xF));
         i = i + 1;

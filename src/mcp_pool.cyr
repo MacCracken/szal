@@ -33,7 +33,19 @@ fn _szal_ratelimit_new(rate_x1000, burst) {
     return rl;
 }
 
-# majra's ratelimit_check, likewise: a new key can grow the limiter's bucket map.
+# 1 when the freelist has what majra takes from it for a new key, a bucket and a copy of the key, else 0.
+# majra does not look whether it got them. The blocks asked for go back, and are the next ones handed out.
+fn _szal_ratelimit_room(key) {
+    var bucket = fl_alloc(40);
+    var copy = fl_alloc(strlen(key) + 1);
+    fl_free(bucket);
+    fl_free(copy);
+    if (bucket == 0 || copy == 0) { return 0; }
+    return 1;
+}
+
+# majra's ratelimit_check, likewise: a new key can grow the limiter's bucket map. Ask _szal_ratelimit_room
+# first.
 fn _szal_ratelimit_check(rl, key) {
     var scoped = alloc_push(fl_allocator());
     var ok = ratelimit_check(rl, key);
@@ -52,26 +64,28 @@ enum NetPoolL {
 # NetworkPool::new — three rate limiters with the pool.rs default rate/burst settings.
 fn szal_network_pool_new() {
     var p = fl_alloc(NP_SIZE);
+    if (p == 0) { return 0; }
     store64(p + NP_HTTP, _szal_ratelimit_new(10000, 50));
     store64(p + NP_DNS, _szal_ratelimit_new(100000, 200));
     store64(p + NP_PORT, _szal_ratelimit_new(50000, 100));
     return p;
 }
 
-# NetworkPool::check_http — is an HTTP request to `host` (cstr) allowed under the rate limit?
-fn szal_pool_check_http(p, host) {
-    return _szal_ratelimit_check(load64(p + NP_HTTP), host);
+# 1 when the limiter at `which` (NP_HTTP, NP_DNS, NP_PORT) of the pool `p` allows one more call for `key`
+# (cstr); 0 when it does not, and when there is no pool or no memory to know.
+fn _szal_pool_check(p, which, key) {
+    if (p == 0 || _szal_ratelimit_room(key) == 0) { return 0; }
+    return _szal_ratelimit_check(load64(p + which), key);
 }
+
+# NetworkPool::check_http — is an HTTP request to `host` (cstr) allowed under the rate limit?
+fn szal_pool_check_http(p, host) { return _szal_pool_check(p, NP_HTTP, host); }
 
 # NetworkPool::check_dns — is a DNS lookup for `domain` (cstr) allowed under the rate limit?
-fn szal_pool_check_dns(p, domain) {
-    return _szal_ratelimit_check(load64(p + NP_DNS), domain);
-}
+fn szal_pool_check_dns(p, domain) { return _szal_pool_check(p, NP_DNS, domain); }
 
 # NetworkPool::check_port — is a port scan for `key` (cstr) allowed under the rate limit?
-fn szal_pool_check_port(p, key) {
-    return _szal_ratelimit_check(load64(p + NP_PORT), key);
-}
+fn szal_pool_check_port(p, key) { return _szal_pool_check(p, NP_PORT, key); }
 
 # Global network pool (Rust's `static NETWORK_POOL: LazyLock<NetworkPool>`). The lazy-init guard is
 # the prescribed Cyrius idiom (state.md): 0 = uninitialised. ratelimit_check is internally

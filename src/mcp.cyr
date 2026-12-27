@@ -29,8 +29,8 @@
 # Usage: include "src/mcp.cyr" (after src/vendor/bote-core.cyr + lib/bayan + lib/str + lib/result).
 # Requires: src/vendor/bote-core.cyr (tool_registry_new/dispatcher_*/tool_def_new/schema_new),
 #   lib/bayan.cyr (json_v build), lib/str.cyr, lib/vec.cyr, lib/result.cyr (Ok/Err),
-#   lib/syscalls.cyr (sys_getcwd), src/json.cyr. src/error.cyr is NOT needed (MCP codes
-#   are their own taxonomy).
+#   lib/syscalls.cyr (sys_getcwd), src/json.cyr (and through it src/bounds.cyr). src/error.cyr is NOT
+#   needed (MCP codes are their own taxonomy).
 
 # ── McpErrorCode — structured error taxonomy (mod.rs 104-138) ───────────────
 # Permanent: Validation/NotFound/PermissionDenied. Transient (retryable): Timeout/IoError/Internal.
@@ -63,68 +63,184 @@ fn szal_mcp_err_retryable(code) {
 }
 
 # --- Result builders ---
-# Each returns a JSON object Str: {"content":[{"type":"text","text":<text>}],"isError":<bool>}.
+# Each returns a JSON object Str: {"content":[{"type":"text","text":<text>}],"isError":<bool>}, on the heap
+# alloc() serves. Its length is known before it is written, so it costs its own size and no more. One that
+# would be longer than SZAL_MAX_ANSWER is not written: the result is an error that says so, and "out of
+# memory" when there is no room for it, or when the text handed in is 0, a refused one.
 
-# Build the inner content array [{"type":"text","text":text}] (text is a Str). Internal.
-fn _mcp_content(text) {
-    var arr = bayan_json_v_arr_new();
-    var item = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(item, str_from("type"), bayan_json_v_str_new(str_from("text")));
-    bayan_json_v_obj_set(item, str_from("text"), bayan_json_v_str_new(text));
-    bayan_json_v_arr_push(arr, item);
-    return arr;
+# What stands in for an McpErrorCode in _mcp_answer: a success, and an error without a code.
+enum SzalAnswerKind {
+    SZAL_ANSWER_OK = 0 - 1;
+    SZAL_ANSWER_ERROR = 0 - 2;
+}
+
+# The answer when there is no memory for any other: it needs none.
+fn _mcp_no_memory() {
+    return "{\"content\":[{\"type\":\"text\",\"text\":\"out of memory\"}],\"isError\":true,"
+        + "\"_meta\":{\"error_code\":\"internal\",\"retryable\":true}}";
+}
+
+# What stands before the text in every answer.
+fn _mcp_answer_head() { return "{\"content\":[{\"type\":\"text\",\"text\":\""; }
+
+# What follows the text in an answer of `kind` (an McpErrorCode or an SzalAnswerKind), written to `p`, which
+# has room for 128 bytes. Returns its length.
+fn _mcp_answer_tail(p, kind) {
+    var tail = "\"}],\"isError\":false}";
+    if (kind == SZAL_ANSWER_ERROR) { tail = "\"}],\"isError\":true}"; }
+    if (kind >= 0) { tail = "\"}],\"isError\":true,\"_meta\":{\"error_code\":\""; }
+    var n = strlen(tail);
+    memcpy(p, tail, n);
+    if (kind < 0) { return n; }
+    var name = szal_mcp_err_name(kind);
+    memcpy(p + n, name, strlen(name));
+    n = n + strlen(name);
+    var retry = "\",\"retryable\":false}}";
+    if (szal_mcp_err_retryable(kind) == 1) { retry = "\",\"retryable\":true}}"; }
+    memcpy(p + n, retry, strlen(retry));
+    return n + strlen(retry);
+}
+
+# The answer of `kind` with the `n` bytes at `d` as its text: a C string on alloc()'s heap, never 0.
+fn _mcp_answer(d, n, kind) {
+    var tail[128];
+    var tn = _mcp_answer_tail(&tail, kind);
+    var head = _mcp_answer_head();
+    var hn = strlen(head);
+    var w = hn + _szal_text_len(d, n, 0) + tn;
+    if (w > SZAL_MAX_ANSWER) { return _mcp_too_long(); }
+    var p = alloc(w + 1);
+    if (p == 0) { return _mcp_no_memory(); }
+    memcpy(p, head, hn);
+    var end = _szal_text_put(p + hn, d, n);
+    memcpy(end, &tail, tn);
+    store8(end + tn, 0);
+    return p;
+}
+
+# The validation error for a call past the limit `max`: `<what> <max><unit>`.
+fn _mcp_limit(what, max, unit) {
+    var text[160];
+    var n = strlen(what);
+    memcpy(&text, what, n);
+    n = n + fmt_int_buf(max, &text + n);
+    memcpy(&text + n, unit, strlen(unit));
+    return _mcp_answer(&text, n + strlen(unit), SZAL_MCP_VALIDATION);
+}
+fn _mcp_too_long() { return _mcp_limit("the answer would be longer than ", SZAL_MAX_ANSWER, " bytes"); }
+
+# The answer `c` as a Str. Its 16 bytes can be refused too, and there is a Str for that case.
+var _mcp_no_memory_str[2];
+fn _mcp_answer_str(c) {
+    var s = str_from(c);
+    if (s != 0) { return s; }
+    store64(&_mcp_no_memory_str, _mcp_no_memory());
+    store64(&_mcp_no_memory_str + 8, strlen(_mcp_no_memory()));
+    return &_mcp_no_memory_str;
+}
+fn _mcp_answer_of(text, kind) {
+    if (text == 0) { return _mcp_answer_str(_mcp_no_memory()); }
+    return _mcp_answer_str(_mcp_answer(str_data(text), str_len(text), kind));
 }
 
 # A successful MCP tool response carrying `text` (a Str). Mirrors result_ok.
-fn szal_result_ok(text) {
-    var o = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(o, str_from("content"), _mcp_content(text));
-    bayan_json_v_obj_set(o, str_from("isError"), bayan_json_v_bool_new(0));
-    var s = _szal_json_build(o);
-    return s;
-}
+fn szal_result_ok(text) { return _mcp_answer_of(text, SZAL_ANSWER_OK); }
 
 # A successful response whose text is `value` (a json_v) pretty-printed once. Mirrors result_ok_json.
 fn szal_result_ok_json(value) {
-    var text = bayan_json_v_build_pretty(value, 2);
-    return szal_result_ok(text);
+    var al = _call_open();
+    if (al == 0) { return _mcp_answer_str(_mcp_no_memory()); }
+    return _mcp_answer_str(_ans_close(al, _ans_json(al, value)));
 }
 
 # An error MCP tool response carrying message `msg` (a Str). Mirrors result_error.
-fn szal_result_error(msg) {
-    var o = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(o, str_from("content"), _mcp_content(msg));
-    bayan_json_v_obj_set(o, str_from("isError"), bayan_json_v_bool_new(1));
-    var s = _szal_json_build(o);
-    return s;
-}
+fn szal_result_error(msg) { return _mcp_answer_of(msg, SZAL_ANSWER_ERROR); }
 
 # An error response with a structured error code: adds "_meta":{"error_code","retryable"}. `code` is
 # an McpErrorCode, `msg` a Str. Mirrors result_error_typed.
 fn szal_result_error_typed(code, msg) {
-    var o = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(o, str_from("content"), _mcp_content(msg));
-    bayan_json_v_obj_set(o, str_from("isError"), bayan_json_v_bool_new(1));
-    var meta = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(meta, str_from("error_code"), bayan_json_v_str_new(str_from(szal_mcp_err_name(code))));
-    bayan_json_v_obj_set(meta, str_from("retryable"), bayan_json_v_bool_new(szal_mcp_err_retryable(code)));
-    bayan_json_v_obj_set(o, str_from("_meta"), meta);
-    var s = _szal_json_build(o);
-    return s;
+    var kind = code;
+    if (kind < 0) { kind = SZAL_MCP_INTERNAL; }
+    return _mcp_answer_of(msg, kind);
+}
+
+# --- A tool call ---
+#
+# A handler is `fn(args_cstr, claims) -> result_cstr` and hands both its arguments and its work to
+# _ans_call: that opens the call's memory (src/bounds.cyr), parses the arguments into it, and calls the
+# tool's own function as `run(al, o)`, `o` being the arguments' object. What `run` returns is an answer
+# made by one of the _ans_* below, or 0. Then the memory goes back, and only the answer is left. None of them
+# makes one once the call has been refused, memory or a longer answer: `run` ends with 0 then, and the error
+# is made here.
+
+# Call the tool `run` with the arguments `args`. Those that bayan refuses are a validation error, see below.
+fn _ans_call(args, run) {
+    var al = _call_open();
+    if (al == 0) { return _mcp_no_memory(); }
+    var ps = alloc_via(al, bayan_json_parse_state_size());
+    var o = bayan_json_v_parse_ctx_a(al, ps, args, strlen(args));
+    if (o == 0) { return _ans_close(al, _ans_err_str(al, SZAL_MCP_VALIDATION, _mcp_args_reason(al, ps))); }
+    return _ans_close(al, fncall2(run, al, o));
+}
+
+# Call a tool that takes no arguments, and looks at none it is given.
+fn _ans_plain(run) {
+    var al = _call_open();
+    if (al == 0) { return _mcp_no_memory(); }
+    return _ans_close(al, fncall2(run, al, 0));
+}
+
+# Close the call's memory and return `answer`, or the error for why the call was refused.
+fn _ans_close(al, answer) {
+    var why = _call_why(al);
+    _call_close(al);
+    if (answer != 0) { return answer; }
+    if (why == SZAL_CALL_ANSWER) { return _mcp_too_long(); }
+    if (why == SZAL_CALL_MEMORY) {
+        return _mcp_limit("the call would need more than ", SZAL_MAX_CALL_MEMORY, " bytes of memory");
+    }
+    return _mcp_no_memory();
+}
+
+# The answers a tool gives, each a C string, or 0 when the call was refused: the Str `s`; the document `v`
+# pretty-printed; the error `code` with a C string, with a Str, and with a Str between two C strings; and
+# the validation error for a missing field.
+fn _ans_ok(al, s) { return _ans_err_str(al, SZAL_ANSWER_OK, s); }
+fn _ans_json(al, v) { return _ans_json_as(al, v, SZAL_ANSWER_OK); }
+
+# _ans_json as an answer of `kind`: an McpErrorCode or a SzalAnswerKind.
+fn _ans_json_as(al, v, kind) {
+    if (_call_why(al) != SZAL_CALL_FINE) { return 0; }
+    var tail[128];
+    var around = strlen(_mcp_answer_head()) + _mcp_answer_tail(&tail, kind);
+    if (_sj_len(v, 0) + around > SZAL_MAX_ANSWER) { return _call_refuse(al, SZAL_CALL_ANSWER); }
+    return _ans_err_str(al, kind, bayan_json_v_build_pretty_a(al, v, 2));
+}
+fn _ans_err(al, code, c) {
+    if (_call_why(al) != SZAL_CALL_FINE) { return 0; }
+    return _mcp_answer(c, strlen(c), code);
+}
+fn _ans_err_str(al, code, s) {
+    if (s == 0 || _call_why(al) != SZAL_CALL_FINE) { return 0; }
+    return _mcp_answer(str_data(s), str_len(s), code);
+}
+fn _ans_err3(al, code, before, s, after) { return _ans_err_str(al, code, _text3_a(al, before, s, after)); }
+fn _ans_missing(al, field) {
+    return _ans_err_str(al, SZAL_MCP_VALIDATION, _text3_a(al, "missing required field: ", str_from_a(al, field), ""));
 }
 
 # --- Tool arguments ---
 #
-# Every handler that reads arguments parses them with szal_args_parse and, on 0, returns
-# szal_args_error(args) at once. bote always hands a handler an object (`{}` when `arguments` is
-# absent; anything else is a protocol error), so a 0 here means JSON bote's reader accepted and the
-# stdlib's bayan refuses: since bayan 1.11.1 (cyrius 6.7.18) a duplicate object key or a malformed
-# number (`01`). Before 2.3.1 handlers read such arguments as `{}`, so a tool with optional
+# bote always hands a handler an object (`{}` when `arguments` is absent; anything else is a protocol
+# error), so arguments that do not parse here are JSON bote's reader accepted and the stdlib's bayan
+# refuses: since bayan 1.11.1 (cyrius 6.7.18) a duplicate object key or a malformed number (`01`). The tool
+# is not run then (_ans_call). Before 2.3.1 handlers read such arguments as `{}`, so a tool with optional
 # arguments silently ran on its defaults. Rust (serde_json) keeps a duplicate's LAST value; szal
 # refuses instead, because bote's schema check reads the FIRST, and acting on any other value would
 # act on arguments nobody checked (ADR 0003, parity-notes §25).
 
-# Parse a tool's arguments (a JSON object cstr) into a json_v, or 0 if bayan refuses them.
+# Parse a tool's arguments (a JSON object cstr) into a json_v, or 0 if bayan refuses them. For a handler
+# outside szal; szal's own parse them in _ans_call.
 fn szal_args_parse(args) {
     var s = str_from(args);
     return bayan_json_v_parse(s);
@@ -132,23 +248,27 @@ fn szal_args_parse(args) {
 
 # The Validation error for arguments szal_args_parse refused, naming bayan's reason and byte.
 fn szal_args_error(args) {
-    # Re-parse into a state of our own: bayan_json_last_error is shared by every thread, and bote may
+    # Parsed again into a state of our own: bayan_json_last_error is shared by every thread, and bote may
     # run handlers on worker threads, so the reason is read from this call's state only.
-    var ps = alloc(bayan_json_parse_state_size());
-    var mb = str_builder_new();
-    str_builder_add_cstr(mb, "invalid arguments");
-    if (ps != 0) {
-        var s = str_from(args);
-        var v = bayan_json_v_parse_ctx_str(ps, s);
-        if (v == 0) {
-            str_builder_add_cstr(mb, ": ");
-            str_builder_add_cstr(mb, bayan_json_state_error(ps));
-            str_builder_add_cstr(mb, " at byte ");
-            str_builder_add_int(mb, bayan_json_state_error_pos(ps));
-        }
+    var al = _call_open();
+    if (al == 0) { return _mcp_no_memory(); }
+    var ps = alloc_via(al, bayan_json_parse_state_size());
+    bayan_json_v_parse_ctx_a(al, ps, args, strlen(args));
+    return _ans_close(al, _ans_err_str(al, SZAL_MCP_VALIDATION, _mcp_args_reason(al, ps)));
+}
+
+# `invalid arguments: <reason> at byte <n>` from the parse state `ps`, through `al`.
+fn _mcp_args_reason(al, ps) {
+    var sb = str_builder_new_a(al);
+    if (sb == 0) { return 0; }
+    str_builder_add_cstr_a(al, sb, "invalid arguments");
+    if (load8(bayan_json_state_error(ps)) != 0) {
+        str_builder_add_cstr_a(al, sb, ": ");
+        str_builder_add_cstr_a(al, sb, bayan_json_state_error(ps));
+        str_builder_add_cstr_a(al, sb, " at byte ");
+        str_builder_add_int_a(al, sb, bayan_json_state_error_pos(ps));
     }
-    var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(mb));
-    return str_data(e);
+    return str_builder_build_a(al, sb);
 }
 
 # 1 if the Str `s` contains a NUL byte, else 0.
@@ -186,11 +306,10 @@ fn _mcp_args_nul(v) {
     return 0;
 }
 
-# The Validation error for arguments _mcp_args_nul refused (a cstr, as a handler returns).
-fn _mcp_args_nul_error() {
-    var e = szal_result_error_typed(SZAL_MCP_VALIDATION,
-      str_from("invalid arguments: a string contains a NUL byte, and a program's argument cannot"));
-    return str_data(e);
+# The Validation error for arguments _mcp_args_nul refused.
+fn _ans_nul(al) {
+    return _ans_err(al, SZAL_MCP_VALIDATION,
+      "invalid arguments: a string contains a NUL byte, and a program's argument cannot");
 }
 
 # --- szal_validate_path: the filesystem security boundary ---
@@ -199,89 +318,158 @@ fn _mcp_args_nul_error() {
 # sys_getcwd returns counts the NUL on Linux and not on agnos, so only its sign is read. An agnos
 # kernel before 1.57.18 has no working directory: 0, and szal_validate_path refuses every path there
 # rather than confine to a guessed root.
-fn _mcp_getcwd() {
-    var buf = alloc(4096);
-    if (buf == 0) { return 0; }
-    if (sys_getcwd(buf, 4096) <= 0) { return 0; }
-    return buf;
+fn _mcp_getcwd() { return _mcp_getcwd_a(default_alloc()); }
+
+# _mcp_getcwd through the Allocator `al`.
+fn _mcp_getcwd_a(al) {
+    var buf[4096];
+    if (sys_getcwd(&buf, 4096) <= 0) { return 0; }
+    var n = strlen(&buf);
+    var p = alloc_via(al, n + 1);
+    if (p == 0) { return 0; }
+    memcpy(p, &buf, n + 1);
+    return p;
 }
 
 # Lexically normalize an absolute path Str: split on '/', drop ""/"." components, pop on ".."
-# (bounded at root), rejoin "/"-prefixed. No symlink resolution (see module header). Internal.
-fn _mcp_normalize(abs) {
-    var parts = str_split(abs, 47);
-    var comps = vec_new();
-    var n = vec_len(parts);
+# (bounded at root), rejoin "/"-prefixed. No symlink resolution (see module header). Through `al`; 0 when
+# refused. Internal.
+fn _mcp_normalize(al, abs) {
+    var d = str_data(abs);
+    var n = str_len(abs);
+    var p = alloc_via(al, n + 2);
+    if (p == 0) { return 0; }
+    var o = 0;
     var i = 0;
     while (i < n) {
-        var p = vec_get(parts, i);
-        if (str_len(p) == 0) {
-            i = i;
-        } elif (str_eq_cstr(p, ".") == 1) {
-            i = i;
-        } elif (str_eq_cstr(p, "..") == 1) {
-            if (vec_len(comps) > 0) { vec_pop(comps); }
-        } else {
-            vec_push(comps, p);
+        var e = i;
+        while (e < n && load8(d + e) != 47) { e = e + 1; }
+        var len = e - i;
+        if (len == 2 && load8(d + i) == 46 && load8(d + i + 1) == 46) {
+            while (o > 0 && load8(p + o - 1) != 47) { o = o - 1; }
+            if (o > 0) { o = o - 1; }
+        } elif (len > 1 || (len == 1 && load8(d + i) != 46)) {
+            store8(p + o, 47);
+            memcpy(p + o + 1, d + i, len);
+            o = o + 1 + len;
         }
-        i = i + 1;
+        i = e + 1;
     }
-    var m = vec_len(comps);
-    var sb = str_builder_new();
-    if (m == 0) {
-        str_builder_add_cstr(sb, "/");
-        var root = str_builder_build(sb);
-        return root;
+    if (o == 0) {
+        store8(p, 47);
+        o = 1;
     }
-    var k = 0;
-    while (k < m) {
-        str_builder_add_byte(sb, 47);
-        str_builder_add(sb, vec_get(comps, k));
-        k = k + 1;
-    }
-    var out = str_builder_build(sb);
-    return out;
+    store8(p + o, 0);
+    return str_new_a(al, p, o);
 }
 
 # Validate that `path` (a Str) resolves under the current working directory. Returns Ok(normalized
 # absolute path Str) or Err(message Str). Rejects absolute paths outside cwd, `..` escapes, and a NUL
 # byte: the kernel reads a path up to its first NUL, so `..<NUL>` would be checked as a plain name and
 # opened as `..`. Mirrors validate_path (mod.rs 156-193), lexically (no fs canonicalize in Cyrius).
-fn szal_validate_path(path) {
-    if (_mcp_has_nul(path) == 1) { return Err(str_from("path contains a NUL byte")); }
-    var cwdc = _mcp_getcwd();
-    if (cwdc == 0) { return Err(str_from("failed to get cwd")); }
-    var cwd = str_from(cwdc);
+fn szal_validate_path(path) { return _mcp_validate_a(default_alloc(), path); }
 
-    # Build the absolute candidate: absolute path as-is, else cwd + "/" + path.
-    var is_abs = 0;
-    if (str_len(path) > 0) {
-        if (load8(str_data(path)) == 47) { is_abs = 1; }
-    }
+# szal_validate_path through the Allocator `al`. A refused allocation is an Err as well, with 0 for its
+# message where that one was refused.
+fn _mcp_validate_a(al, path) {
+    if (_mcp_has_nul(path) == 1) { return Err(str_from_a(al, "path contains a NUL byte")); }
+    var cwd = _mcp_getcwd_a(al);
+    if (cwd == 0) { return Err(str_from_a(al, "failed to get cwd")); }
+    var cn = strlen(cwd);
+
+    # The absolute candidate: an absolute path as it is, else cwd + "/" + path.
     var abs = path;
-    if (is_abs == 0) {
-        var ab = str_builder_new();
-        str_builder_add(ab, cwd);
-        str_builder_add_byte(ab, 47);
-        str_builder_add(ab, path);
-        abs = str_builder_build(ab);
+    if (str_len(path) == 0 || load8(str_data(path)) != 47) {
+        var p = alloc_via(al, cn + 1 + str_len(path));
+        if (p == 0) { return Err(0); }
+        memcpy(p, cwd, cn);
+        store8(p + cn, 47);
+        memcpy(p + cn + 1, str_data(path), str_len(path));
+        abs = str_new_a(al, p, cn + 1 + str_len(path));
     }
+    if (abs == 0) { return Err(0); }
+    var norm = _mcp_normalize(al, abs);
+    if (norm == 0) { return Err(0); }
 
-    var norm = _mcp_normalize(abs);
-    # Confinement: normalized == cwd, or normalized starts with cwd + "/".
-    if (str_eq(norm, cwd) == 1) { return Ok(norm); }
-    var pb = str_builder_new();
-    str_builder_add(pb, cwd);
-    str_builder_add_byte(pb, 47);
-    var prefix = str_builder_build(pb);
-    if (str_starts_with(norm, prefix) == 1) { return Ok(norm); }
+    # Confinement: the normalized path is cwd, or starts with cwd + "/".
+    var nd = str_data(norm);
+    var nn = str_len(norm);
+    if (nn >= cn && memeq(nd, cwd, cn) == 1) {
+        if (nn == cn) { return Ok(norm); }
+        if (load8(nd + cn) == 47) { return Ok(norm); }
+    }
+    return Err(_text3_a(al, "path '", path, "' is outside working directory"));
+}
 
-    var eb = str_builder_new();
-    str_builder_add_cstr(eb, "path '");
-    str_builder_add(eb, path);
-    str_builder_add_cstr(eb, "' is outside working directory");
-    var emsg = str_builder_build(eb);
-    return Err(emsg);
+# --- opening a file ---
+
+# Open the file `path` (a C string) with `flags`; its size goes to size@0. Returns the descriptor, or a
+# negative number, also for what is no regular file. That is not even opened: a pipe would let go of the
+# program that waits at its other end, and lose what it writes. What came to stand there between the look and
+# the open is told by the descriptor, and the open does not wait for a pipe either.
+fn _mcp_open(path, flags, size) {
+    var sb[256];
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (sys_stat(path, strlen(path), &sb) == 0 && _mcp_is_file(&sb) == 0) { return 0 - 1; }
+    var fd = file_open(path, flags, 0x1A4);
+    if (fd < 0) { return fd; }
+    var rc = sys_stat(path, strlen(path), &sb);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (sys_fstatat(AT_FDCWD, path, &sb, 0) == 0 && _mcp_is_file(&sb) == 0) { return 0 - 1; }
+    var fd = file_open(path, flags | O_NONBLOCK | O_CLOEXEC, 0x1A4);
+    if (fd < 0) { return fd; }
+    var rc = sys_fstat(fd, &sb);
+    #endif
+    if (rc < 0 || _mcp_is_file(&sb) == 0) {
+        file_close(fd);
+        return 0 - 1;
+    }
+    store64(size, load64(&sb + STAT_SIZE));
+    return fd;
+}
+
+# 1 when the stat record `sb` is that of a regular file, else 0.
+fn _mcp_is_file(sb) {
+    if ((load64(sb + STAT_MODE) & 0xF000) == 0x8000) { return 1; }
+    return 0;
+}
+
+# Read the first `cap` bytes of the file `path` (a Str), which has to lie in the working directory. They go
+# to got@0 and their number to got@8, and 0 is returned. Otherwise got@0 is 0 and the answer is returned.
+# The buffer is no larger than the file; /proc gives 0 as the size of a file that has text in it.
+fn _mcp_read_file(al, path, cap, got) {
+    store64(got, 0);
+    var vr_t, vr_v = _mcp_validate_a(al, path);
+    if (is_err_result(vr_t) == 1) { return _ans_err_str(al, SZAL_MCP_PERMISSION_DENIED, err_code_of(vr_t, vr_v)); }
+    var vpath = result_unwrap(vr_t, vr_v);
+    var size = 0;
+    var fd = _mcp_open(str_data(vpath), O_RDONLY, &size);
+    if (fd >= 0) {
+        if (size > 0 && size < cap) { cap = size; }
+        var buf = alloc_via(al, cap);
+        var n = 0 - 1;
+        if (buf != 0) { n = _mcp_read_full(fd, buf, cap); }
+        file_close(fd);
+        if (n >= 0) {
+            store64(got, buf);
+            store64(got + 8, n);
+            return 0;
+        }
+    }
+    return _ans_err3(al, SZAL_MCP_IO_ERROR, "failed to read ", vpath, "");
+}
+
+# Read up to `cap` bytes from `fd` into `buf`, to the end of the file: their number, or a negative error.
+fn _mcp_read_full(fd, buf, cap) {
+    var total = 0;
+    while (total < cap) {
+        var n = file_read(fd, buf + total, cap - total);
+        if (n < 0) { return n; }
+        if (n == 0) { return total; }
+        total = total + n;
+    }
+    return total;
 }
 
 # --- ToolDef helper + Tool pair + registration ---

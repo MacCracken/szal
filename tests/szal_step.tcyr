@@ -309,6 +309,32 @@ fn main() {
     assert_eq(step_backoff(bog), BACKOFF_FIXED, "unknown backoff -> Fixed");
     assert_eq(step_trigger_mode(bog), SZAL_TRIGGER_ALL, "unknown trigger_mode -> All");
 
+    test_group("step_from_json — every field of the wrong type is as if it were missing");
+    var odd = step_from_json(str_from("{\"id\":1,\"name\":2,\"description\":3,\"timeout_ms\":\"4\",\"max_retries\":[]," +
+        "\"retry_delay_ms\":true,\"backoff\":5,\"rollbackable\":1,\"step_type\":6,\"condition\":7," +
+        "\"depends_on\":\"x\",\"trigger_mode\":8,\"sub_steps\":{},\"hardware\":\"9\"}"));
+    assert(odd != 0, "it is a step");
+    assert(step_id_hi(odd) != 0, "with an id of its own");
+    assert(str_eq_cstr(step_name(odd), ""), "no name");
+    assert(str_eq_cstr(step_description(odd), ""), "no description");
+    assert_eq(step_timeout_ms(odd), 30000, "timeout_ms");
+    assert_eq(step_max_retries(odd), 0, "max_retries");
+    assert_eq(step_retry_delay_ms(odd), 1000, "retry_delay_ms");
+    assert_eq(step_backoff(odd), BACKOFF_FIXED, "backoff");
+    assert_eq(step_rollbackable(odd), 0, "rollbackable");
+    assert_eq(step_step_type(odd), 0, "step_type");
+    assert_eq(step_condition(odd), 0, "condition");
+    assert_eq(step_depends_on_len(odd), 0, "depends_on");
+    assert_eq(step_trigger_mode(odd), SZAL_TRIGGER_ALL, "trigger_mode");
+    assert_eq(step_sub_steps_len(odd), 0, "sub_steps");
+    assert_eq(step_hardware(odd), REQ_NONE, "hardware");
+    # Of the dependencies only those that are ids count, and an id that is none gives way to a new one.
+    var few = step_from_json(str_from("{\"id\":\"no id\",\"depends_on\":[1,\"no id\"," +
+        "\"00000000-0000-0001-0000-000000000002\",null]}"));
+    assert_eq((step_id_hi(few) >> 12) & 15, 4, "a new id");
+    assert_eq(step_depends_on_len(few), 1, "one dependency of four");
+    assert_eq(step_depends_on_lo(few, 0), 2, "the one that is an id");
+
     test_group("step_from_json — malformed input returns 0");
     assert_eq(step_from_json(str_from("not json")), 0, "malformed json -> 0");
 

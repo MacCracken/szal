@@ -4,6 +4,7 @@
 #   szhelper big <n>                  -> <n> bytes 'o' on stdout and <n> bytes 'e' on stderr, exit 3
 #   szhelper stdin <any>              -> reads fd 0 to EOF, stdout "SZH-IN <bytes>", exit 0
 #   szhelper pwd <any>                -> its working directory on stdout, exit 0
+#   szhelper hang <0|1>               -> stdout "SZH-HANG"; closes both streams when 1; never exits
 include "lib/syscalls.cyr"
 include "lib/string.cyr"
 include "lib/alloc.cyr"
@@ -50,6 +51,11 @@ fn agc_main() {
         if (sys_getcwd(dir, 256) <= 0) { return 91; }
         agc_put(1, dir);
         return 0;
+    }
+    if (streq(role, "hang") == 1) {
+        agc_put(1, "SZH-HANG");
+        if (agc_num(argv(2)) == 1) { sys_close(1); sys_close(2); }
+        while (1 == 1) { sys_sleep_ms(20); }
     }
     agc_put(1, "SZH-OUT argc=");
     agc_dec(1, argc());

@@ -1,0 +1,1781 @@
+# szal_tool_answers.tcyr — what the tools answer to 604 ordinary and broken calls, word for word.
+#
+# The wanted answers are not this code's own: they are those of szal 2.4.0, whose tools were written another way.
+# Four differ on purpose (CHANGELOG 2.4.1): the two of szal_base64 for input that is no base64, and those of
+# szal_git_status and szal_git_branch for a place that is not there.
+#
+# In the table ` stands for ", so that JSON can be read in it; $ is the working directory and <id> a random
+# UUID. JSON is compared without its spaces; an error begins with `!` and its code. The files and the git
+# repositories the calls ask about are made in szal_answers/ first (_fixture), and go at the end.
+#
+#   cyrius build --strict --no-deps tests/szal_tool_answers.tcyr build/test_tool_answers
+#   ./build/test_tool_answers
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/trait.cyr"
+include "lib/assert.cyr"
+include "lib/io.cyr"
+include "lib/bayan.cyr"
+include "lib/chrono.cyr"
+include "lib/sakshi.cyr"
+include "lib/log.cyr"
+include "lib/thread.cyr"
+include "lib/async.cyr"
+include "lib/patra.cyr"
+include "lib/fs.cyr"
+include "lib/process.cyr"
+include "src/vendor/ai-hwaccel.cyr"
+include "src/vendor/majra.cyr"
+include "src/vendor/bote-core.cyr"
+include "src/json.cyr"
+include "src/error.cyr"
+include "src/state.cyr"
+include "src/uuid.cyr"
+include "src/md5.cyr"
+include "src/bus.cyr"
+include "src/step.cyr"
+include "src/condition.cyr"
+include "src/flow.cyr"
+include "src/migration.cyr"
+include "src/engine_result.cyr"
+include "src/storage.cyr"
+include "src/metrics.cyr"
+include "src/engine_core.cyr"
+include "src/engine_step_exec.cyr"
+include "src/engine_sequential.cyr"
+include "src/engine_hierarchical.cyr"
+include "src/engine_parallel.cyr"
+include "src/engine_dag.cyr"
+include "src/engine_queue_runner.cyr"
+include "src/engine_distributed.cyr"
+include "src/engine_hardware.cyr"
+include "src/engine_runner.cyr"
+include "src/engine_subflow.cyr"
+include "src/stream.cyr"
+include "src/sql_store.cyr"
+include "src/mcp.cyr"
+include "src/mcp_pool.cyr"
+include "src/mcp_tenant.cyr"
+include "src/mcp_tools_encoding.cyr"
+include "lib/ct.cyr"
+include "lib/thread_local.cyr"
+include "lib/sigil.cyr"
+include "lib/random.cyr"
+include "src/mcp_tools_hash.cyr"
+include "src/mcp_tools_system.cyr"
+include "src/mcp_tools_json.cyr"
+include "src/mcp_tools_template.cyr"
+include "src/mcp_tools_conversion.cyr"
+include "lib/math.cyr"
+include "src/mcp_tools_math.cyr"
+include "src/mcp_tools_state.cyr"
+include "src/mcp_tools_step.cyr"
+include "src/mcp_tools_flow.cyr"
+include "src/mcp_tools_engine.cyr"
+include "src/mcp_tools_file.cyr"
+include "src/mcp_tools_process.cyr"
+include "src/mcp_tools_git.cyr"
+include "lib/net.cyr"
+include "src/mcp_tools_net.cyr"
+
+fn _handler_of(name) {
+    if (_all == 0) { _all = szal_all_tools(); }
+    var i = 0;
+    while (i < vec_len(_all)) {
+        var t = vec_get(_all, i);
+        if (streq(tool_def_name(szal_tool_def_of(t)), name) == 1) { return szal_tool_handler_of(t); }
+        i = i + 1;
+    }
+    return 0;
+}
+var _all = 0;
+
+# The table writes ` for ", so that JSON can be read in it.
+fn _quoted(c) {
+    var n = strlen(c);
+    var p = alloc(n + 1);
+    var i = 0;
+    while (i <= n) {
+        var b = load8(c + i);
+        if (b == 96) { b = 34; }
+        store8(p + i, b);
+        i = i + 1;
+    }
+    return p;
+}
+
+# 1 when the 36 bytes at `d` are a random UUID.
+fn _is_uuid4(d) {
+    var i = 0;
+    while (i < 36) {
+        var c = load8(d + i);
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (c != 45) { return 0; } }
+        elif (_uuid_unhex(c) < 0) { return 0; }
+        i = i + 1;
+    }
+    return load8(d + 14) == 52;
+}
+
+# The text `s` with `$` for the working directory and <id> for each random UUID.
+fn _masked(s) {
+    var d = str_data(s);
+    var n = str_len(s);
+    var cwd = _mcp_getcwd();
+    var cn = strlen(cwd);
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < n) {
+        if (i + cn <= n && memeq(d + i, cwd, cn) == 1) {
+            str_builder_add_cstr(sb, "$");
+            i = i + cn;
+        } elif (i + 36 <= n && _is_uuid4(d + i) == 1) {
+            str_builder_add_cstr(sb, "<id>");
+            i = i + 36;
+        } else {
+            str_builder_add_byte(sb, load8(d + i));
+            i = i + 1;
+        }
+    }
+    return str_cstr(str_builder_build(sb));
+}
+
+# What the tool `name` answers to `args`: its text, JSON without spaces in it, behind `!<code>: ` when it is an
+# error. An array of files is put in the order of their names.
+fn _answer(name, args) {
+    var r = bayan_json_v_parse(str_from(fncall2(_handler_of(name), args, 0)));
+    var item = bayan_json_v_arr_get(bayan_json_v_obj_get_by_cstr(r, "content"), 0);
+    var text = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(item, "text"));
+    if (bayan_json_v_bool(bayan_json_v_obj_get_by_cstr(r, "isError")) == 1) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "!");
+        str_builder_add(sb, bayan_json_v_str(bayan_json_v_obj_get_by_cstr(
+            bayan_json_v_obj_get_by_cstr(r, "_meta"), "error_code")));
+        str_builder_add_cstr(sb, ": ");
+        str_builder_add(sb, text);
+        return _masked(str_builder_build(sb));
+    }
+    var v = bayan_json_v_parse(text);
+    if (bayan_json_v_is_obj(v) == 0 && bayan_json_v_is_arr(v) == 0) { return _masked(text); }
+    if (streq(name, "szal_dir_list") == 1) { return _by_name(v); }
+    return _masked(bayan_json_v_build(v));
+}
+fn _by_name(v) {
+    var n = bayan_json_v_arr_len(v);
+    var all = alloc(n * 16 + 8);
+    var i = 0;
+    while (i < n) {
+        store64(all + i * 8, bayan_json_v_build(bayan_json_v_arr_get(v, i)));
+        i = i + 1;
+    }
+    _szal_sort(all, all + n * 8, n, &_str_by, 0);
+    var sb = str_builder_new();
+    i = 0;
+    while (i < n) {
+        if (i > 0) { str_builder_add_cstr(sb, " "); }
+        str_builder_add(sb, load64(all + i * 8));
+        i = i + 1;
+    }
+    return _masked(str_builder_build(sb));
+}
+fn _str_by(ctx, x, y) { return _str_order(x, y); }
+
+# The tool `name` answers `args` with `want`; a `*` at its end stands for anything. It gives back what it took:
+# every block of the freelist, where a call's memory comes from, and every descriptor. (The limiter keeps the name
+# of a host, so the tools of the net are not asked for that here.)
+fn _says(name, args, want) {
+    var live = fl_live_count();
+    var fd = _next_fd();
+    var got = _answer(name, _quoted(args));
+    if (fl_live_count() != live && streq(name, "szal_port_check") == 0 && streq(name, "szal_dns_lookup") == 0) {
+        _kept = _kept + 1;
+        assert(0, name);
+    }
+    if (_next_fd() != fd) {
+        _open = _open + 1;
+        assert(0, name);
+    }
+    want = _quoted(want);
+    var n = strlen(want);
+    if (n > 0 && load8(want + n - 1) == 42) {
+        store8(want + n - 1, 0);
+        if (strlen(got) >= n - 1) { store8(got + n - 1, 0); }
+    }
+    return assert_streq(got, want, args);
+}
+
+var _kept = 0;
+var _open = 0;
+
+# The number the next descriptor will have.
+fn _next_fd() {
+    var fd = sys_open("/dev/null", O_RDONLY, 0);
+    sys_close(fd);
+    return fd;
+}
+
+# Run a script; 0 when all of it went well.
+fn _shell(script) {
+    var a = vec_new();
+    vec_push(a, "/bin/sh");
+    vec_push(a, "-ec");
+    vec_push(a, script);
+    return exec_vec(a);
+}
+
+# With GIT_DIR and GIT_WORK_TREE set, git works in the new repository or not at all, never in one around it.
+fn _fixture() {
+    return "rm -rf szal_answers\n"
+        + "mkdir -p szal_answers/d/e\n"
+        + "cd szal_answers\n"
+        + "printf 'one two\\nthree\\n' > a.txt\n"
+        + "printf '' > empty\n"
+        + "printf 'a\\377b' > bad\n"
+        + "printf 'caf\\303\\251 x' > utf8\n"
+        + "printf 'xyz' > d/x\n"
+        + "printf 'y' > d/e/y\n"
+        + "ln -s a.txt link\n"
+        + "ln -s d dlink\n"
+        + "ln -s nowhere gone\n"
+        + "deep=deep\n"
+        + "i=0\n"
+        + "while [ $i -lt 25 ]; do deep=$deep/n; i=$((i+1)); done\n"
+        + "mkdir -p $deep\n"
+        + "chmod 444 utf8\n"
+        + "TZ=UTC0 touch -t 202001020304.05 a.txt utf8 d\n"
+        + "unset GIT_INDEX_FILE GIT_OBJECT_DIRECTORY\n"
+        + "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n"
+        + "# With both of these set, git works here or not at all.\n"
+        + "in_repo() { export GIT_DIR=\"$PWD/$1/.git\" GIT_WORK_TREE=\"$PWD/$1\"; }\n"
+        + "commit() {\n"
+        + "    git add -A\n"
+        + "    GIT_AUTHOR_NAME=$1 GIT_AUTHOR_EMAIL=$1@example.org GIT_AUTHOR_DATE=\"2020-01-0$2T00:00:00+0100\" \\\n"
+        + "    GIT_COMMITTER_NAME=$1 GIT_COMMITTER_EMAIL=$1@example.org GIT_COMMITTER_DATE=\"2020-01-0$2T00:00:00+0100\" \\\n"
+        + "        git commit -q -m \"$3\"\n"
+        + "}\n"
+        + "in_repo none\n"
+        + "git init -q --object-format=sha1 -b main none\n"
+        + "in_repo clean\n"
+        + "git init -q --object-format=sha1 -b main clean\n"
+        + "printf 'x\\n' > clean/x\n"
+        + "commit Ann 1 only\n"
+        + "# 102 commits.\n"
+        + "in_repo many\n"
+        + "git init -q --object-format=sha1 -b main many\n"
+        + "i=0\n"
+        + "while [ $i -lt 102 ]; do\n"
+        + "    i=$((i+1))\n"
+        + "    printf 'commit refs/heads/main\\ncommitter Ann <Ann@example.org> %d +0100\\ndata 1\\nx\\n' $((1577836800+i))\n"
+        + "done | git fast-import --quiet\n"
+        + "in_repo repo\n"
+        + "git init -q --object-format=sha1 -b main repo\n"
+        + "printf '1\\n2\\n3\\n4\\n5\\n6\\n' > repo/f\n"
+        + "printf 'g\\n' > repo/g\n"
+        + "printf 'h\\n' > repo/h\n"
+        + "commit Ann 1 first\n"
+        + "git update-ref refs/heads/side HEAD\n"
+        + "printf '1b\\n2\\n3\\n4\\n5\\n6\\n' > repo/f\n"
+        + "commit Bob 2 'second | with | four | bars | in it'\n"
+        + "printf '1b\\n2c\\n3\\n4\\n5\\n6\\n' > repo/f\n"
+        + "commit Cid 3 third\n"
+        + "printf '1b\\n2c\\n3c\\n4\\n5\\n6\\n' > repo/f\n"
+        + "commit Cid 4 fourth\n"
+        + "git update-ref refs/remotes/origin/main HEAD\n"
+        + "printf '1b\\n2c\\n3c\\n4a\\n5\\n6\\n' > repo/f\n"
+        + "commit Ann 5 fifth\n"
+        + "printf '1b\\n2c\\n3c\\n4a\\n5c\\n6\\n' > repo/f\n"
+        + "commit Cid 6 sixth\n"
+        + "printf 'g2\\n' > repo/g\n"
+        + "printf 's\\n' > repo/s\n"
+        + "git add g s\n"
+        + "printf 'g3\\n' > repo/g\n"
+        + "rm repo/h\n"
+        + "printf 'u\\n' > repo/u1\n"
+        + "printf 'u\\n' > repo/u2\n";
+}
+
+fn t_uuid_base64() {
+    _says("szal_uuid", "{}",
+        "<id>");
+    _says("szal_uuid", "{`count`:0}",
+        "[]");
+    _says("szal_uuid", "{`count`:2}",
+        "[`<id>`,`<id>`]");
+    _says("szal_uuid", "{`count`:`3`}",
+        "<id>");
+    _says("szal_base64", "{`input`:`hello`}",
+        "aGVsbG8=");
+    _says("szal_base64", "{`input`:`hello`,`operation`:`encode`}",
+        "aGVsbG8=");
+    _says("szal_base64", "{`input`:``}",
+        "");
+    _says("szal_base64", "{`input`:`aGVsbG8=`,`operation`:`decode`}",
+        "hello");
+    _says("szal_base64", "{`input`:``,`operation`:`decode`}",
+        "");
+    _says("szal_base64", "{`input`:`!!!!`,`operation`:`decode`}",
+        "!internal: base64 decode error: a byte outside the alphabet");
+    _says("szal_base64", "{`input`:`YQ`,`operation`:`decode`}",
+        "!internal: base64 decode error: the length is not a multiple of 4");
+    _says("szal_base64", "{`input`:`/w==`,`operation`:`decode`}",
+        "!internal: decoded bytes are not valid UTF-8");
+    _says("szal_base64", "{`input`:`x`,`operation`:`x`}",
+        "!validation: invalid operation: x");
+    _says("szal_base64", "{`input`:`x`,`operation`:5}",
+        "eA==");
+    _says("szal_base64", "{`input`:5}",
+        "!validation: missing required field: input");
+    return 0;
+}
+
+fn t_sha256_md5() {
+    _says("szal_sha256", "{`input`:``}",
+        "{`algorithm`:`sha256`,`hash`:`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`,`input_bytes`:0}");
+    _says("szal_sha256", "{`input`:`abc`}",
+        "{`algorithm`:`sha256`,`hash`:`ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`,`input_bytes`:3}");
+    _says("szal_sha256", "{`file`:`szal_answers/a.txt`}",
+        "{`algorithm`:`sha256`,`hash`:`6481b98de00b3b8c0eccd56b3877aa72d7cbb9c2b97142fa35f7177f9456926d`,`input_bytes`:14}");
+    _says("szal_sha256", "{`file`:`szal_answers/empty`}",
+        "{`algorithm`:`sha256`,`hash`:`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`,`input_bytes`:0}");
+    _says("szal_sha256", "{`input`:`abc`,`file`:`szal_answers/a.txt`}",
+        "{`algorithm`:`sha256`,`hash`:`ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`,`input_bytes`:3}");
+    _says("szal_sha256", "{`input`:5}",
+        "!validation: provide either 'input' or 'file'");
+    _says("szal_sha256", "{`input`:5,`file`:5}",
+        "!validation: provide either 'input' or 'file'");
+    _says("szal_sha256", "{`file`:`/etc/passwd`}",
+        "!permission_denied: path '/etc/passwd' is outside working directory");
+    _says("szal_sha256", "{`file`:`szal_answers/none/x`}",
+        "!io_error: failed to read $/szal_answers/none/x");
+    _says("szal_sha256", "{`file`:`szal_answers/d`}",
+        "!io_error: failed to read $/szal_answers/d");
+    _says("szal_md5", "{`input`:``}",
+        "{`algorithm`:`md5`,`hash`:`d41d8cd98f00b204e9800998ecf8427e`,`input_bytes`:0}");
+    _says("szal_md5", "{`input`:`abc`}",
+        "{`algorithm`:`md5`,`hash`:`900150983cd24fb0d6963f7d28e17f72`,`input_bytes`:3}");
+    _says("szal_md5", "{`input`:`éééééééééééééééééééééééééééééééé`}",
+        "{`algorithm`:`md5`,`hash`:`4f9422a963487c03fd6bedc66273647e`,`input_bytes`:64}");
+    _says("szal_md5", "{`input`:1}",
+        "!validation: missing required field: input");
+    return 0;
+}
+
+fn t_cwd_env_get() {
+    _says("szal_cwd", "{}",
+        "$");
+    _says("szal_env_get", "{`name`:`SZAL_NO_SUCH_NAME`}",
+        "!not_found: environment variable not set: SZAL_NO_SUCH_NAME");
+    _says("szal_env_get", "{`name`:1}",
+        "!validation: missing required field: name");
+    return 0;
+}
+
+fn t_state() {
+    _says("szal_state_check", "{`state`:`created`}",
+        "{`state`:`created`,`is_terminal`:false,`valid_transitions`:[`running`]}");
+    _says("szal_state_check", "{`state`:`running`}",
+        "{`state`:`running`,`is_terminal`:false,`valid_transitions`:[`paused`,`completed`,`failed`,`rolling_back`,`cancelled`]}");
+    _says("szal_state_check", "{`state`:`paused`}",
+        "{`state`:`paused`,`is_terminal`:false,`valid_transitions`:[`running`,`cancelled`]}");
+    _says("szal_state_check", "{`state`:`completed`}",
+        "{`state`:`completed`,`is_terminal`:true,`valid_transitions`:[]}");
+    _says("szal_state_check", "{`state`:`failed`}",
+        "{`state`:`failed`,`is_terminal`:false,`valid_transitions`:[`rolling_back`]}");
+    _says("szal_state_check", "{`state`:`rolling_back`}",
+        "{`state`:`rolling_back`,`is_terminal`:false,`valid_transitions`:[`failed`,`rolled_back`]}");
+    _says("szal_state_check", "{`state`:`rolled_back`}",
+        "{`state`:`rolled_back`,`is_terminal`:true,`valid_transitions`:[]}");
+    _says("szal_state_check", "{`state`:`cancelled`}",
+        "{`state`:`cancelled`,`is_terminal`:true,`valid_transitions`:[]}");
+    _says("szal_state_check", "{`state`:`Running`}",
+        "!validation: invalid state: Running");
+    _says("szal_state_check", "{`state`:``}",
+        "!validation: invalid state: ");
+    _says("szal_state_check", "{`state`:1}",
+        "!validation: missing required field: state");
+    _says("szal_state_transition", "{`from`:`created`,`to`:`running`}",
+        "{`from`:`created`,`to`:`running`,`valid`:true}");
+    _says("szal_state_transition", "{`from`:`completed`,`to`:`running`}",
+        "{`from`:`completed`,`to`:`running`,`valid`:false}");
+    _says("szal_state_transition", "{`from`:`x`,`to`:`running`}",
+        "!validation: missing or invalid 'from' state");
+    _says("szal_state_transition", "{`from`:`created`,`to`:`x`}",
+        "!validation: missing or invalid 'to' state");
+    _says("szal_state_transition", "{`from`:`running`,`to`:`created`}",
+        "{`from`:`running`,`to`:`created`,`valid`:false}");
+    _says("szal_state_transition", "{`to`:`created`}",
+        "!validation: missing or invalid 'from' state");
+    _says("szal_state_transition", "{`from`:`created`}",
+        "!validation: missing or invalid 'to' state");
+    _says("szal_state_lifecycle", "{}",
+        "[{`state`:`created`,`is_terminal`:false,`transitions_to`:[`running`]},{`state`:`running`,`is_terminal`:false,`transitions_to`:[`paused`,`completed`,`failed`,`rolling_back`,`cancelled`]},{`state`:`paused`,`is_terminal`:false,`transitions_to`:[`running`,`cancelled`]},{`state`:`completed`,`is_terminal`:true,`transitions_to`:[]},{`state`:`failed`,`is_terminal`:false,`transitions_to`:[`rolling_back`]},{`state`:`rolling_back`,`is_terminal`:false,`transitions_to`:[`failed`,`rolled_back`]},{`state`:`rolled_back`,`is_terminal`:true,`transitions_to`:[]},{`state`:`cancelled`,`is_terminal`:true,`transitions_to`:[]}]");
+    return 0;
+}
+
+fn t_json_path() {
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.0`}",
+        "1");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.1.c`}",
+        "`d`");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.1`}",
+        "{`c`:`d`}");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.2`}",
+        "!not_found: index 2 not found at '2'");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.x`}",
+        "!not_found: key 'x' not found");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.`}",
+        "!not_found: key '' not found");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.00`}",
+        "1");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.b.-1`}",
+        "!not_found: key '-1' not found");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.`}",
+        "0");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a.0`}",
+        "!not_found: index 0 not found at '0'");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`n`}",
+        "null");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`n.x`}",
+        "!not_found: key 'x' not found");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`t`}",
+        "true");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`f`}",
+        "-1.5");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`u`}",
+        "18446744073709551615");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`s`}",
+        "`x\\`y`");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`s.0`}",
+        "!not_found: index 0 not found at '0'");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`o`}",
+        "{}");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`e`}",
+        "[]");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`e.0`}",
+        "!not_found: index 0 not found at '0'");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:``}",
+        "!not_found: key '' not found");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`x`}",
+        "!not_found: key 'x' not found");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`,`path`:`a`}",
+        "{`b`:[1,{`c`:`d`}],``:0,`0`:`key`}");
+    _says("szal_json_path", "{`json`:`[[1,2],[3]]`,`path`:`1.0`}",
+        "3");
+    _says("szal_json_path", "{`json`:`5`,`path`:`0`}",
+        "!not_found: index 0 not found at '0'");
+    _says("szal_json_path", "{`json`:`{`,`path`:`a`}",
+        "!validation: invalid JSON");
+    _says("szal_json_path", "{`json`:`{\\`a\\`:{\\`b\\`:[1,{\\`c\\`:\\`d\\`}],\\`\\`:0,\\`0\\`:\\`key\\`},\\`n\\`:null,\\`t\\`:true,\\`f\\`:-1.5,\\`u\\`:18446744073709551615,\\`s\\`:\\`x\\\\\\`y\\`,\\`o\\`:{},\\`e\\`:[]}`}",
+        "!validation: missing required field: path");
+    _says("szal_json_path", "{`path`:`a`}",
+        "!validation: missing required field: json");
+    _says("szal_json_path", "{`json`:5,`path`:`a`}",
+        "!validation: missing required field: json");
+    return 0;
+}
+
+fn t_json_diff() {
+    _says("szal_json_diff", "{`a`:`null`,`b`:`null`}",
+        "{`equal`:true,`a_type`:`null`,`b_type`:`null`}");
+    _says("szal_json_diff", "{`a`:`null`,`b`:`false`}",
+        "{`equal`:false,`a_type`:`null`,`b_type`:`boolean`}");
+    _says("szal_json_diff", "{`a`:`null`,`b`:`0`}",
+        "{`equal`:false,`a_type`:`null`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`true`,`b`:`true`}",
+        "{`equal`:true,`a_type`:`boolean`,`b_type`:`boolean`}");
+    _says("szal_json_diff", "{`a`:`true`,`b`:`false`}",
+        "{`equal`:false,`a_type`:`boolean`,`b_type`:`boolean`}");
+    _says("szal_json_diff", "{`a`:`false`,`b`:`false`}",
+        "{`equal`:true,`a_type`:`boolean`,`b_type`:`boolean`}");
+    _says("szal_json_diff", "{`a`:`1`,`b`:`1`}",
+        "{`equal`:true,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`1`,`b`:`2`}",
+        "{`equal`:false,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`-1`,`b`:`1`}",
+        "{`equal`:false,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`1`,`b`:`1.0`}",
+        "{`equal`:false,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`1.5`,`b`:`1.5`}",
+        "{`equal`:true,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`1.5`,`b`:`2.5`}",
+        "{`equal`:false,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`1.5`,`b`:`\\`1.5\\``}",
+        "{`equal`:false,`a_type`:`number`,`b_type`:`string`}");
+    _says("szal_json_diff", "{`a`:`\\`a\\``,`b`:`\\`a\\``}",
+        "{`equal`:true,`a_type`:`string`,`b_type`:`string`}");
+    _says("szal_json_diff", "{`a`:`\\`a\\``,`b`:`\\`b\\``}",
+        "{`equal`:false,`a_type`:`string`,`b_type`:`string`}");
+    _says("szal_json_diff", "{`a`:`\\`a\\``,`b`:`\\`ab\\``}",
+        "{`equal`:false,`a_type`:`string`,`b_type`:`string`}");
+    _says("szal_json_diff", "{`a`:`[]`,`b`:`[]`}",
+        "{`equal`:true,`a_type`:`array`,`b_type`:`array`}");
+    _says("szal_json_diff", "{`a`:`[]`,`b`:`{}`}",
+        "{`equal`:false,`a_type`:`array`,`b_type`:`object`}");
+    _says("szal_json_diff", "{`a`:`[1,2]`,`b`:`[1,2]`}",
+        "{`equal`:true,`a_type`:`array`,`b_type`:`array`}");
+    _says("szal_json_diff", "{`a`:`[1,2]`,`b`:`[1,3]`}",
+        "{`equal`:false,`a_type`:`array`,`b_type`:`array`}");
+    _says("szal_json_diff", "{`a`:`[1,2]`,`b`:`[2,1]`}",
+        "{`equal`:false,`a_type`:`array`,`b_type`:`array`}");
+    _says("szal_json_diff", "{`a`:`[1]`,`b`:`[1,2]`}",
+        "{`equal`:false,`a_type`:`array`,`b_type`:`array`}");
+    _says("szal_json_diff", "{`a`:`[1,2]`,`b`:`[1]`}",
+        "{`equal`:false,`a_type`:`array`,`b_type`:`array`}");
+    _says("szal_json_diff", "{`a`:`{}`,`b`:`{}`}",
+        "{`equal`:true,`a_type`:`object`,`b_type`:`object`}");
+    _says("szal_json_diff", "{`a`:`{\\`a\\`:1}`,`b`:`{\\`a\\`:2}`}",
+        "{`equal`:false,`a_type`:`object`,`b_type`:`object`}");
+    _says("szal_json_diff", "{`a`:`{\\`a\\`:1}`,`b`:`{\\`a\\`:1}`}",
+        "{`equal`:true,`a_type`:`object`,`b_type`:`object`}");
+    _says("szal_json_diff", "{`a`:`{\\`a\\`:[{\\`b\\`:null}]}`,`b`:`{\\`a\\`:[{\\`b\\`:null}]}`}",
+        "{`equal`:true,`a_type`:`object`,`b_type`:`object`}");
+    _says("szal_json_diff", "{`a`:`{\\`a\\`:[{\\`b\\`:null}]}`,`b`:`{\\`a\\`:[{\\`b\\`:0}]}`}",
+        "{`equal`:false,`a_type`:`object`,`b_type`:`object`}");
+    _says("szal_json_diff", "{`a`:`18446744073709551615`,`b`:`18446744073709551615`}",
+        "{`equal`:true,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`18446744073709551615`,`b`:`18446744073709551614`}",
+        "{`equal`:false,`a_type`:`number`,`b_type`:`number`}");
+    _says("szal_json_diff", "{`a`:`{`,`b`:`1`}",
+        "!validation: invalid JSON in 'a'");
+    _says("szal_json_diff", "{`a`:`1`,`b`:`{`}",
+        "!validation: invalid JSON in 'b'");
+    _says("szal_json_diff", "{`a`:`1`}",
+        "!validation: missing required field: b");
+    _says("szal_json_diff", "{`b`:`1`}",
+        "!validation: missing required field: a");
+    _says("szal_json_diff", "{`a`:1,`b`:`1`}",
+        "!validation: missing required field: a");
+    return 0;
+}
+
+fn t_json_validate() {
+    _says("szal_json_validate", "{`json`:`{\\`a\\`:1}`}",
+        "{`valid`:true,`type`:`object`,`size_bytes`:7}");
+    _says("szal_json_validate", "{`json`:`[1]`}",
+        "{`valid`:true,`type`:`array`,`size_bytes`:3}");
+    _says("szal_json_validate", "{`json`:`\\`x\\``}",
+        "{`valid`:true,`type`:`string`,`size_bytes`:3}");
+    _says("szal_json_validate", "{`json`:`1`}",
+        "{`valid`:true,`type`:`number`,`size_bytes`:1}");
+    _says("szal_json_validate", "{`json`:`1.5`}",
+        "{`valid`:true,`type`:`number`,`size_bytes`:3}");
+    _says("szal_json_validate", "{`json`:`true`}",
+        "{`valid`:true,`type`:`boolean`,`size_bytes`:4}");
+    _says("szal_json_validate", "{`json`:`null`}",
+        "{`valid`:true,`type`:`null`,`size_bytes`:4}");
+    _says("szal_json_validate", "{`json`:`18446744073709551615`}",
+        "{`valid`:true,`type`:`number`,`size_bytes`:20}");
+    _says("szal_json_validate", "{`json`:``}",
+        "{`valid`:false,`error`:`unexpected EOF`,`position`:0}");
+    _says("szal_json_validate", "{`json`:`{`}",
+        "{`valid`:false,`error`:`unexpected EOF in string`,`position`:1}");
+    _says("szal_json_validate", "{`json`:`[1,]`}",
+        "{`valid`:false,`error`:`unexpected character`,`position`:3}");
+    _says("szal_json_validate", "{`json`:`{\\`a\\`:1,\\`a\\`:2}`}",
+        "{`valid`:false,`error`:`duplicate key`,`position`:7}");
+    _says("szal_json_validate", "{`json`:`nul`}",
+        "{`valid`:false,`error`:`expected 'null'`,`position`:0}");
+    _says("szal_json_validate", "{`json`:`[1] 2`}",
+        "{`valid`:false,`error`:`trailing content after JSON value`,`position`:4}");
+    _says("szal_json_validate", "{`json`:`\\`\\\\u12\\``}",
+        "{`valid`:false,`error`:`\\\\u needs 4 hex digits`,`position`:3}");
+    _says("szal_json_validate", "{`json`:1}",
+        "!validation: missing required field: json");
+    return 0;
+}
+
+fn t_template_render() {
+    _says("szal_template_render", "{`template`:``,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "");
+    _says("szal_template_render", "{`template`:`plain`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "plain");
+    _says("szal_template_render", "{`template`:`{{s}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "x");
+    _says("szal_template_render", "{`template`:`a{{s}}b{{s}}c`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "axbxc");
+    _says("szal_template_render", "{`template`:`{{ s }}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "x");
+    _says("szal_template_render", "{`template`:`{{n}} {{f}} {{t}} {{z}}|`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "1 2.5 true |");
+    _says("szal_template_render", "{`template`:`{{o}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "{`k`:[1,`a`],`é`:`ü`}");
+    _says("szal_template_render", "{`template`:`{{o.k}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "[1,`a`]");
+    _says("szal_template_render", "{`template`:`{{o.é}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "ü");
+    _says("szal_template_render", "{`template`:`{{o.x}}|{{x}}|{{s.x}}|{{}}|`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "|||e|");
+    _says("szal_template_render", "{`template`:`{{s`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "{{s");
+    _says("szal_template_render", "{`template`:`{{s}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "{{s}");
+    _says("szal_template_render", "{`template`:`{s}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "{s}}");
+    _says("szal_template_render", "{`template`:`{{{s}}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "}");
+    _says("szal_template_render", "{`template`:`{{s}}{{`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "x{{");
+    _says("szal_template_render", "{`template`:`}}{{s}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "}}x");
+    _says("szal_template_render", "{`template`:`{ {s}}`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "{ {s}}");
+    _says("szal_template_render", "{`template`:`é{{s}}é`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "éxé");
+    _says("szal_template_render", "{`template`:`{{o. k}}|{{o .k}}|`,`variables`:{`s`:`x`,`n`:1,`f`:2.5,`t`:true,`z`:null,`o`:{`k`:[1,`a`],`é`:`ü`},``:`e`}}",
+        "||");
+    _says("szal_template_render", "{`template`:`{{a}}`,`variables`:`x`}",
+        "!validation: missing required field: variables");
+    _says("szal_template_render", "{`template`:1,`variables`:{}}",
+        "!validation: missing required field: template");
+    _says("szal_template_render", "{`template`:`x`}",
+        "!validation: missing required field: variables");
+    return 0;
+}
+
+fn t_wc() {
+    _says("szal_wc", "{`text`:``}",
+        "{`lines`:0,`words`:0,`chars`:0,`bytes`:0}");
+    _says("szal_wc", "{`text`:`a`}",
+        "{`lines`:1,`words`:1,`chars`:1,`bytes`:1}");
+    _says("szal_wc", "{`text`:`a\\n`}",
+        "{`lines`:1,`words`:1,`chars`:2,`bytes`:2}");
+    _says("szal_wc", "{`text`:`a b`}",
+        "{`lines`:1,`words`:2,`chars`:3,`bytes`:3}");
+    _says("szal_wc", "{`text`:`  a  b `}",
+        "{`lines`:1,`words`:2,`chars`:7,`bytes`:7}");
+    _says("szal_wc", "{`text`:`a\\tb\\r\\nc\\u000bd\\fe`}",
+        "{`lines`:2,`words`:5,`chars`:10,`bytes`:10}");
+    _says("szal_wc", "{`text`:`\\n\\n`}",
+        "{`lines`:2,`words`:0,`chars`:2,`bytes`:2}");
+    _says("szal_wc", "{`text`:`\\na`}",
+        "{`lines`:2,`words`:1,`chars`:2,`bytes`:2}");
+    _says("szal_wc", "{`text`:`é ü`}",
+        "{`lines`:1,`words`:2,`chars`:3,`bytes`:5}");
+    _says("szal_wc", "{`text`:`no end\\nof line`}",
+        "{`lines`:2,`words`:4,`chars`:14,`bytes`:14}");
+    _says("szal_wc", "{`file`:`szal_answers/a.txt`}",
+        "{`lines`:2,`words`:3,`chars`:14,`bytes`:14}");
+    _says("szal_wc", "{`file`:`szal_answers/empty`}",
+        "{`lines`:0,`words`:0,`chars`:0,`bytes`:0}");
+    _says("szal_wc", "{`file`:`szal_answers/bad`}",
+        "{`lines`:1,`words`:1,`chars`:3,`bytes`:3}");
+    _says("szal_wc", "{`text`:`x`,`file`:`szal_answers/a.txt`}",
+        "{`lines`:1,`words`:1,`chars`:1,`bytes`:1}");
+    _says("szal_wc", "{`file`:`/etc/passwd`}",
+        "!permission_denied: path '/etc/passwd' is outside working directory");
+    _says("szal_wc", "{`file`:`szal_answers/x`}",
+        "!io_error: failed to read $/szal_answers/x");
+    _says("szal_wc", "{}",
+        "!validation: provide either 'text' or 'file'");
+    _says("szal_wc", "{`text`:1}",
+        "!validation: provide either 'text' or 'file'");
+    return 0;
+}
+
+fn t_text_replace() {
+    _says("szal_text_replace", "{`text`:`aXbXc`,`search`:`X`,`replace`:`-`}",
+        "a-b-c");
+    _says("szal_text_replace", "{`text`:`aXbXc`,`search`:`X`,`replace`:`-`,`all`:false}",
+        "a-bXc");
+    _says("szal_text_replace", "{`text`:`aXbXc`,`search`:`X`,`replace`:`-`,`all`:true}",
+        "a-b-c");
+    _says("szal_text_replace", "{`text`:`aXbXc`,`search`:`X`,`replace`:``}",
+        "abc");
+    _says("szal_text_replace", "{`text`:`aXbXc`,`search`:`X`,`replace`:`long`}",
+        "alongblongc");
+    _says("szal_text_replace", "{`text`:`aXbXc`,`search`:`X`,`replace`:`long`,`all`:false}",
+        "alongbXc");
+    _says("szal_text_replace", "{`text`:`aaa`,`search`:`aa`,`replace`:`b`}",
+        "ba");
+    _says("szal_text_replace", "{`text`:`aaaa`,`search`:`aa`,`replace`:`a`}",
+        "aa");
+    _says("szal_text_replace", "{`text`:`abab`,`search`:`ab`,`replace`:`ab`}",
+        "abab");
+    _says("szal_text_replace", "{`text`:`abc`,`search`:`x`,`replace`:`y`}",
+        "abc");
+    _says("szal_text_replace", "{`text`:`abc`,`search`:``,`replace`:`y`}",
+        "abc");
+    _says("szal_text_replace", "{`text`:``,`search`:`a`,`replace`:`b`}",
+        "");
+    _says("szal_text_replace", "{`text`:`abc`,`search`:`abc`,`replace`:``}",
+        "");
+    _says("szal_text_replace", "{`text`:`abc`,`search`:`abcd`,`replace`:``}",
+        "abc");
+    _says("szal_text_replace", "{`text`:`aé`,`search`:`é`,`replace`:`e`}",
+        "ae");
+    _says("szal_text_replace", "{`text`:`XaX`,`search`:`X`,`replace`:`XX`}",
+        "XXaXX");
+    _says("szal_text_replace", "{`text`:`aXbX`,`search`:`X`,`replace`:`-`,`all`:5}",
+        "a-b-");
+    _says("szal_text_replace", "{`text`:`a`,`search`:`a`}",
+        "!validation: missing required field: replace");
+    _says("szal_text_replace", "{`text`:`a`,`replace`:`a`}",
+        "!validation: missing required field: search");
+    _says("szal_text_replace", "{`search`:`a`,`replace`:`a`}",
+        "!validation: missing required field: text");
+    return 0;
+}
+
+fn t_text_split_text_join() {
+    _says("szal_text_split", "{`text`:`a,b`,`delimiter`:`,`}",
+        "[`a`,`b`]");
+    _says("szal_text_split", "{`text`:`a,b`}",
+        "[`a,b`]");
+    _says("szal_text_split", "{`text`:`a\\nb`}",
+        "[`a`,`b`]");
+    _says("szal_text_split", "{`text`:`a\\nb\\n`}",
+        "[`a`,`b`,``]");
+    _says("szal_text_split", "{`text`:`,a,`,`delimiter`:`,`}",
+        "[``,`a`,``]");
+    _says("szal_text_split", "{`text`:``,`delimiter`:`,`}",
+        "[``]");
+    _says("szal_text_split", "{`text`:`a`,`delimiter`:`,`}",
+        "[`a`]");
+    _says("szal_text_split", "{`text`:`a--b---c`,`delimiter`:`--`}",
+        "[`a`,`b`,`-c`]");
+    _says("szal_text_split", "{`text`:`abc`,`delimiter`:``}",
+        "[`abc`]");
+    _says("szal_text_split", "{`text`:`aXXXb`,`delimiter`:`XX`}",
+        "[`a`,`Xb`]");
+    _says("szal_text_split", "{`text`:`a,b`,`delimiter`:5}",
+        "[`a,b`]");
+    _says("szal_text_split", "{`text`:`é,ü`,`delimiter`:`,`}",
+        "[`é`,`ü`]");
+    _says("szal_text_split", "{`delimiter`:`,`}",
+        "!validation: missing required field: text");
+    _says("szal_text_join", "{`parts`:[`a`,`b`]}",
+        "a\nb");
+    _says("szal_text_join", "{`parts`:[`a`,`b`],`separator`:`, `}",
+        "a, b");
+    _says("szal_text_join", "{`parts`:[`a`],`separator`:`,`}",
+        "a");
+    _says("szal_text_join", "{`parts`:[],`separator`:`,`}",
+        "");
+    _says("szal_text_join", "{`parts`:[``,``,``],`separator`:`,`}",
+        ",,");
+    _says("szal_text_join", "{`parts`:[`a`,1,null,`b`,[`c`]],`separator`:`-`}",
+        "a-b");
+    _says("szal_text_join", "{`parts`:[1],`separator`:`,`}",
+        "");
+    _says("szal_text_join", "{`parts`:[`a`,`b`],`separator`:``}",
+        "ab");
+    _says("szal_text_join", "{`parts`:[`a`,`b`],`separator`:5}",
+        "a\nb");
+    _says("szal_text_join", "{`parts`:`a`}",
+        "!validation: missing required field: parts");
+    _says("szal_text_join", "{`separator`:`,`}",
+        "!validation: missing required field: parts");
+    return 0;
+}
+
+fn t_base_convert() {
+    _says("szal_base_convert", "{`value`:`255`,`from_base`:10,`to_base`:16}",
+        "{`input`:`255`,`from_base`:10,`to_base`:16,`result`:`0xff`}");
+    _says("szal_base_convert", "{`value`:`0xFF`,`from_base`:16,`to_base`:2}",
+        "{`input`:`0xFF`,`from_base`:16,`to_base`:2,`result`:`0b11111111`}");
+    _says("szal_base_convert", "{`value`:`0Xff`,`from_base`:16,`to_base`:10}",
+        "{`input`:`0Xff`,`from_base`:16,`to_base`:10,`result`:`255`}");
+    _says("szal_base_convert", "{`value`:`0b101`,`from_base`:2,`to_base`:10}",
+        "{`input`:`0b101`,`from_base`:2,`to_base`:10,`result`:`5`}");
+    _says("szal_base_convert", "{`value`:`0B101`,`from_base`:2,`to_base`:8}",
+        "{`input`:`0B101`,`from_base`:2,`to_base`:8,`result`:`0o5`}");
+    _says("szal_base_convert", "{`value`:`0o17`,`from_base`:8,`to_base`:10}",
+        "{`input`:`0o17`,`from_base`:8,`to_base`:10,`result`:`15`}");
+    _says("szal_base_convert", "{`value`:`0O17`,`from_base`:8,`to_base`:16}",
+        "{`input`:`0O17`,`from_base`:8,`to_base`:16,`result`:`0xf`}");
+    _says("szal_base_convert", "{`value`:`0`,`from_base`:10,`to_base`:2}",
+        "{`input`:`0`,`from_base`:10,`to_base`:2,`result`:`0b0`}");
+    _says("szal_base_convert", "{`value`:`0`,`from_base`:10,`to_base`:8}",
+        "{`input`:`0`,`from_base`:10,`to_base`:8,`result`:`0o0`}");
+    _says("szal_base_convert", "{`value`:`0`,`from_base`:10,`to_base`:10}",
+        "{`input`:`0`,`from_base`:10,`to_base`:10,`result`:`0`}");
+    _says("szal_base_convert", "{`value`:`0`,`from_base`:10,`to_base`:16}",
+        "{`input`:`0`,`from_base`:10,`to_base`:16,`result`:`0x0`}");
+    _says("szal_base_convert", "{`value`:`7`,`from_base`:10,`to_base`:16}",
+        "{`input`:`7`,`from_base`:10,`to_base`:16,`result`:`0x7`}");
+    _says("szal_base_convert", "{`value`:`9`,`from_base`:10,`to_base`:16}",
+        "{`input`:`9`,`from_base`:10,`to_base`:16,`result`:`0x9`}");
+    _says("szal_base_convert", "{`value`:`10`,`from_base`:10,`to_base`:16}",
+        "{`input`:`10`,`from_base`:10,`to_base`:16,`result`:`0xa`}");
+    _says("szal_base_convert", "{`value`:`15`,`from_base`:10,`to_base`:16}",
+        "{`input`:`15`,`from_base`:10,`to_base`:16,`result`:`0xf`}");
+    _says("szal_base_convert", "{`value`:`16`,`from_base`:10,`to_base`:16}",
+        "{`input`:`16`,`from_base`:10,`to_base`:16,`result`:`0x10`}");
+    _says("szal_base_convert", "{`value`:`zz`,`from_base`:16,`to_base`:10}",
+        "!validation: invalid number 'zz' for base 16");
+    _says("szal_base_convert", "{`value`:`1x10`,`from_base`:16,`to_base`:10}",
+        "!validation: invalid number '1x10' for base 16");
+    _says("szal_base_convert", "{`value`:`0x`,`from_base`:16,`to_base`:10}",
+        "!validation: invalid number '0x' for base 16");
+    _says("szal_base_convert", "{`value`:``,`from_base`:10,`to_base`:2}",
+        "!validation: invalid number '' for base 10");
+    _says("szal_base_convert", "{`value`:`8`,`from_base`:8,`to_base`:10}",
+        "!validation: invalid number '8' for base 8");
+    _says("szal_base_convert", "{`value`:`2`,`from_base`:2,`to_base`:10}",
+        "!validation: invalid number '2' for base 2");
+    _says("szal_base_convert", "{`value`:`a`,`from_base`:10,`to_base`:16}",
+        "!validation: invalid number 'a' for base 10");
+    _says("szal_base_convert", "{`value`:`g`,`from_base`:16,`to_base`:10}",
+        "!validation: invalid number 'g' for base 16");
+    _says("szal_base_convert", "{`value`:`G`,`from_base`:16,`to_base`:10}",
+        "!validation: invalid number 'G' for base 16");
+    _says("szal_base_convert", "{`value`:`AbC`,`from_base`:16,`to_base`:10}",
+        "{`input`:`AbC`,`from_base`:16,`to_base`:10,`result`:`2748`}");
+    _says("szal_base_convert", "{`value`:`-1`,`from_base`:10,`to_base`:2}",
+        "!validation: invalid number '-1' for base 10");
+    _says("szal_base_convert", "{`value`:` 1`,`from_base`:10,`to_base`:2}",
+        "!validation: invalid number ' 1' for base 10");
+    _says("szal_base_convert", "{`value`:`0b1`,`from_base`:16,`to_base`:10}",
+        "{`input`:`0b1`,`from_base`:16,`to_base`:10,`result`:`1`}");
+    _says("szal_base_convert", "{`value`:`9223372036854775807`,`from_base`:10,`to_base`:16}",
+        "{`input`:`9223372036854775807`,`from_base`:10,`to_base`:16,`result`:`0x7fffffffffffffff`}");
+    _says("szal_base_convert", "{`value`:`1`,`from_base`:3,`to_base`:10}",
+        "!validation: supported bases: 2, 8, 10, 16");
+    _says("szal_base_convert", "{`value`:`1`,`from_base`:10,`to_base`:3}",
+        "!validation: supported bases: 2, 8, 10, 16");
+    _says("szal_base_convert", "{`value`:`1`,`from_base`:10,`to_base`:0}",
+        "!validation: supported bases: 2, 8, 10, 16");
+    _says("szal_base_convert", "{`from_base`:10,`to_base`:2}",
+        "!validation: missing required field: value");
+    _says("szal_base_convert", "{`value`:`1`,`to_base`:2}",
+        "!validation: missing required field: from_base");
+    _says("szal_base_convert", "{`value`:`1`,`from_base`:10}",
+        "!validation: missing required field: to_base");
+    _says("szal_base_convert", "{`value`:`1`,`from_base`:`10`,`to_base`:2}",
+        "!validation: missing required field: from_base");
+    _says("szal_base_convert", "{`value`:`1`,`from_base`:-10,`to_base`:2}",
+        "!validation: missing required field: from_base");
+    return 0;
+}
+
+fn t_byte_format() {
+    _says("szal_byte_format", "{`bytes`:0}",
+        "{`bytes`:0,`formatted`:`0.00 B`,`kb`:0.0,`mb`:0.0,`gb`:0.0}");
+    _says("szal_byte_format", "{`bytes`:1}",
+        "{`bytes`:1,`formatted`:`1.00 B`,`kb`:0.0009765625,`mb`:9.5367431640625e-7,`gb`:9.313225746154785e-10}");
+    _says("szal_byte_format", "{`bytes`:1023}",
+        "{`bytes`:1023,`formatted`:`1023.00 B`,`kb`:0.9990234375,`mb`:0.0009756088256835938,`gb`:9.527429938316345e-7}");
+    _says("szal_byte_format", "{`bytes`:1024}",
+        "{`bytes`:1024,`formatted`:`1.00 KB`,`kb`:1.0,`mb`:0.0009765625,`gb`:9.5367431640625e-7}");
+    _says("szal_byte_format", "{`bytes`:1025}",
+        "{`bytes`:1025,`formatted`:`1.00 KB`,`kb`:1.0009765625,`mb`:0.0009775161743164063,`gb`:9.546056389808655e-7}");
+    _says("szal_byte_format", "{`bytes`:1048575}",
+        "{`bytes`:1048575,`formatted`:`1024.00 KB`,`kb`:1023.9990234375,`mb`:0.9999990463256836,`gb`:0.0009765615686774254}");
+    _says("szal_byte_format", "{`bytes`:1048576}",
+        "{`bytes`:1048576,`formatted`:`1.00 MB`,`kb`:1024.0,`mb`:1.0,`gb`:0.0009765625}");
+    _says("szal_byte_format", "{`bytes`:1073741823}",
+        "{`bytes`:1073741823,`formatted`:`1024.00 MB`,`kb`:1048575.9990234375,`mb`:1023.9999990463257,`gb`:0.9999999990686774}");
+    _says("szal_byte_format", "{`bytes`:1073741824}",
+        "{`bytes`:1073741824,`formatted`:`1.00 GB`,`kb`:1048576.0,`mb`:1024.0,`gb`:1.0}");
+    _says("szal_byte_format", "{`bytes`:1099511627775}",
+        "{`bytes`:1099511627775,`formatted`:`1024.00 GB`,`kb`:1073741823.9990234,`mb`:1048575.9999990463,`gb`:1023.9999999990687}");
+    _says("szal_byte_format", "{`bytes`:1099511627776}",
+        "{`bytes`:1099511627776,`formatted`:`1.00 TB`,`kb`:1073741824.0,`mb`:1048576.0,`gb`:1024.0}");
+    _says("szal_byte_format", "{`bytes`:9223372036854775807}",
+        "{`bytes`:9223372036854775807,`formatted`:`8388608.00 TB`,`kb`:9007199254740992.0,`mb`:8796093022208.0,`gb`:8589934592.0}");
+    _says("szal_byte_format", "{`bytes`:1.5}",
+        "!validation: missing required field: bytes");
+    _says("szal_byte_format", "{`bytes`:-1}",
+        "!validation: missing required field: bytes");
+    _says("szal_byte_format", "{}",
+        "!validation: missing required field: bytes");
+    return 0;
+}
+
+fn t_duration_format() {
+    _says("szal_duration_format", "{`seconds`:0}",
+        "{`seconds`:0.0,`formatted`:`0s`,`days`:0,`hours`:0,`minutes`:0}");
+    _says("szal_duration_format", "{`seconds`:1}",
+        "{`seconds`:1.0,`formatted`:`1s`,`days`:0,`hours`:0,`minutes`:0}");
+    _says("szal_duration_format", "{`seconds`:59}",
+        "{`seconds`:59.0,`formatted`:`59s`,`days`:0,`hours`:0,`minutes`:0}");
+    _says("szal_duration_format", "{`seconds`:60}",
+        "{`seconds`:60.0,`formatted`:`1m`,`days`:0,`hours`:0,`minutes`:1}");
+    _says("szal_duration_format", "{`seconds`:61}",
+        "{`seconds`:61.0,`formatted`:`1m 1s`,`days`:0,`hours`:0,`minutes`:1}");
+    _says("szal_duration_format", "{`seconds`:3599}",
+        "{`seconds`:3599.0,`formatted`:`59m 59s`,`days`:0,`hours`:0,`minutes`:59}");
+    _says("szal_duration_format", "{`seconds`:3600}",
+        "{`seconds`:3600.0,`formatted`:`1h`,`days`:0,`hours`:1,`minutes`:60}");
+    _says("szal_duration_format", "{`seconds`:3661}",
+        "{`seconds`:3661.0,`formatted`:`1h 1m 1s`,`days`:0,`hours`:1,`minutes`:61}");
+    _says("szal_duration_format", "{`seconds`:86399}",
+        "{`seconds`:86399.0,`formatted`:`23h 59m 59s`,`days`:0,`hours`:23,`minutes`:1439}");
+    _says("szal_duration_format", "{`seconds`:86400}",
+        "{`seconds`:86400.0,`formatted`:`1d`,`days`:1,`hours`:24,`minutes`:1440}");
+    _says("szal_duration_format", "{`seconds`:90061}",
+        "{`seconds`:90061.0,`formatted`:`1d 1h 1m 1s`,`days`:1,`hours`:25,`minutes`:1501}");
+    _says("szal_duration_format", "{`seconds`:1.9}",
+        "{`seconds`:1.9,`formatted`:`1s`,`days`:0,`hours`:0,`minutes`:0}");
+    _says("szal_duration_format", "{`seconds`:-1}",
+        "{`seconds`:-1.0,`formatted`:`0s`,`days`:0,`hours`:0,`minutes`:0}");
+    _says("szal_duration_format", "{`seconds`:59.99}",
+        "{`seconds`:59.99,`formatted`:`59s`,`days`:0,`hours`:0,`minutes`:0}");
+    _says("szal_duration_format", "{`seconds`:`1`}",
+        "!validation: missing required field: seconds");
+    return 0;
+}
+
+fn t_math_eval() {
+    _says("szal_math_eval", "{`expression`:`1`}",
+        "1");
+    _says("szal_math_eval", "{`expression`:`1+2*3`}",
+        "7");
+    _says("szal_math_eval", "{`expression`:`(1+2)*3`}",
+        "9");
+    _says("szal_math_eval", "{`expression`:`10/4`}",
+        "2.5");
+    _says("szal_math_eval", "{`expression`:`10/3`}",
+        "3.3333333333333335");
+    _says("szal_math_eval", "{`expression`:`7%4`}",
+        "3");
+    _says("szal_math_eval", "{`expression`:`-7%4`}",
+        "-3");
+    _says("szal_math_eval", "{`expression`:`7%-4`}",
+        "3");
+    _says("szal_math_eval", "{`expression`:`5.5%2`}",
+        "1.5");
+    _says("szal_math_eval", "{`expression`:`2*3%4`}",
+        "2");
+    _says("szal_math_eval", "{`expression`:`8/2/2`}",
+        "2");
+    _says("szal_math_eval", "{`expression`:`8-2-1`}",
+        "5");
+    _says("szal_math_eval", "{`expression`:`1+-2`}",
+        "-1");
+    _says("szal_math_eval", "{`expression`:`1--2`}",
+        "3");
+    _says("szal_math_eval", "{`expression`:`2*-3`}",
+        "-6");
+    _says("szal_math_eval", "{`expression`:`8/-2`}",
+        "-4");
+    _says("szal_math_eval", "{`expression`:`-1`}",
+        "-1");
+    _says("szal_math_eval", "{`expression`:`-1.5+1`}",
+        "-0.5");
+    _says("szal_math_eval", "{`expression`:`(-1)`}",
+        "-1");
+    _says("szal_math_eval", "{`expression`:`(-1)*(-2)`}",
+        "2");
+    _says("szal_math_eval", "{`expression`:`((2))`}",
+        "2");
+    _says("szal_math_eval", "{`expression`:`.5`}",
+        "0.5");
+    _says("szal_math_eval", "{`expression`:`1.`}",
+        "1");
+    _says("szal_math_eval", "{`expression`:`0.1+0.2`}",
+        "0.30000000000000004");
+    _says("szal_math_eval", "{`expression`:`1e5`}",
+        "!validation: expression contains invalid characters — only digits, +, -, *, /, %, (, ), . allowed");
+    _says("szal_math_eval", "{`expression`:`1/0`}",
+        "!internal: division by zero");
+    _says("szal_math_eval", "{`expression`:`1%0`}",
+        "!internal: modulo by zero");
+    _says("szal_math_eval", "{`expression`:`0/5`}",
+        "0");
+    _says("szal_math_eval", "{`expression`:`1/(2-2)`}",
+        "!internal: division by zero");
+    _says("szal_math_eval", "{`expression`:`5%(1-1)`}",
+        "!internal: modulo by zero");
+    _says("szal_math_eval", "{`expression`:`1 + 2`}",
+        "3");
+    _says("szal_math_eval", "{`expression`:` 1 `}",
+        "1");
+    _says("szal_math_eval", "{`expression`:`1 2`}",
+        "!internal: unexpected token at position 1");
+    _says("szal_math_eval", "{`expression`:`(1)(2)`}",
+        "!internal: unexpected token at position 3");
+    _says("szal_math_eval", "{`expression`:`2)`}",
+        "!internal: unexpected token at position 1");
+    _says("szal_math_eval", "{`expression`:`(1`}",
+        "!internal: missing closing parenthesis");
+    _says("szal_math_eval", "{`expression`:`(`}",
+        "!internal: unexpected end of expression");
+    _says("szal_math_eval", "{`expression`:`()`}",
+        "!internal: unexpected token");
+    _says("szal_math_eval", "{`expression`:``}",
+        "!internal: unexpected end of expression");
+    _says("szal_math_eval", "{`expression`:`1+`}",
+        "!internal: unexpected end of expression");
+    _says("szal_math_eval", "{`expression`:`1*`}",
+        "!internal: unexpected end of expression");
+    _says("szal_math_eval", "{`expression`:`1/`}",
+        "!internal: unexpected end of expression");
+    _says("szal_math_eval", "{`expression`:`1%`}",
+        "!internal: unexpected end of expression");
+    _says("szal_math_eval", "{`expression`:`(1*`}",
+        "!internal: unexpected end of expression");
+    _says("szal_math_eval", "{`expression`:`*2`}",
+        "!internal: unexpected token");
+    _says("szal_math_eval", "{`expression`:`1..2`}",
+        "!internal: invalid number");
+    _says("szal_math_eval", "{`expression`:`1.2.3`}",
+        "!internal: invalid number");
+    _says("szal_math_eval", "{`expression`:`-`}",
+        "!internal: invalid number");
+    _says("szal_math_eval", "{`expression`:`--1`}",
+        "!internal: invalid number");
+    _says("szal_math_eval", "{`expression`:`-(1)`}",
+        "!internal: invalid number");
+    _says("szal_math_eval", "{`expression`:`1*(2`}",
+        "!internal: missing closing parenthesis");
+    _says("szal_math_eval", "{`expression`:`1/(2`}",
+        "!internal: missing closing parenthesis");
+    _says("szal_math_eval", "{`expression`:`1%(2`}",
+        "!internal: missing closing parenthesis");
+    _says("szal_math_eval", "{`expression`:`(1 2)`}",
+        "!internal: missing closing parenthesis");
+    _says("szal_math_eval", "{`expression`:`(1+2`}",
+        "!internal: missing closing parenthesis");
+    _says("szal_math_eval", "{`expression`:`100000000000000000000`}",
+        "100000000000000000000");
+    _says("szal_math_eval", "{`expression`:`9007199254740993`}",
+        "9007199254740992");
+    _says("szal_math_eval", "{`expression`:`9223372036854775807`}",
+        "9223372036854776000");
+    _says("szal_math_eval", "{`expression`:`1/3`}",
+        "0.3333333333333333");
+    _says("szal_math_eval", "{`expression`:`2^2`}",
+        "!validation: expression contains invalid characters — only digits, +, -, *, /, %, (, ), . allowed");
+    _says("szal_math_eval", "{`expression`:`abc`}",
+        "!validation: expression contains invalid characters — only digits, +, -, *, /, %, (, ), . allowed");
+    _says("szal_math_eval", "{`expression`:`1+a`}",
+        "!validation: expression contains invalid characters — only digits, +, -, *, /, %, (, ), . allowed");
+    _says("szal_math_eval", "{`expression`:1}",
+        "!validation: missing required field: expression");
+    return 0;
+}
+
+fn t_url_encode() {
+    _says("szal_url_encode", "{`input`:` !\\`#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_abcdefghijklmnopqrstuvwxyz{|}~`}",
+        "%20%21%22%23%24%25%26%27%28%29%2A%2B%2C-.%2F0123456789%3A%3B%3C%3D%3E%3F%40ABCDEFGHIJKLMNOPQRSTUVWXYZ%5B%5C%5D%5E_abcdefghijklmnopqrstuvwxyz%7B%7C%7D~");
+    _says("szal_url_encode", "{`input`:`é\\n`,`operation`:`encode`}",
+        "%C3%A9%0A");
+    _says("szal_url_encode", "{`input`:`a b`,`operation`:1}",
+        "a%20b");
+    _says("szal_url_encode", "{`input`:``}",
+        "");
+    _says("szal_url_encode", "{`input`:`a+b%20c%41%2f%2F`,`operation`:`decode`}",
+        "a b cA//");
+    _says("szal_url_encode", "{`input`:`%09|%0A|%0a|%a`,`operation`:`decode`}",
+        "\t|\n|\n|%a");
+    _says("szal_url_encode", "{`input`:`%zz%4z%z4`,`operation`:`decode`}",
+        "%zz%4z%z4");
+    _says("szal_url_encode", "{`input`:`%`,`operation`:`decode`}",
+        "%");
+    _says("szal_url_encode", "{`input`:`%4`,`operation`:`decode`}",
+        "%4");
+    _says("szal_url_encode", "{`input`:`a%4`,`operation`:`decode`}",
+        "a%4");
+    _says("szal_url_encode", "{`input`:`%41`,`operation`:`decode`}",
+        "A");
+    _says("szal_url_encode", "{`input`:`%c3%A9`,`operation`:`decode`}",
+        "é");
+    _says("szal_url_encode", "{`input`:`%C3`,`operation`:`decode`}",
+        "!validation: decoded bytes are not valid UTF-8");
+    _says("szal_url_encode", "{`input`:`%%41`,`operation`:`decode`}",
+        "%A");
+    _says("szal_url_encode", "{`input`:``,`operation`:`decode`}",
+        "");
+    _says("szal_url_encode", "{`input`:`a`,`operation`:`x`}",
+        "!validation: invalid operation: x");
+    _says("szal_url_encode", "{}",
+        "!validation: missing required field: input");
+    return 0;
+}
+
+fn t_step() {
+    _says("szal_step_create", "{`name`:`s`}",
+        "{`id`:`<id>`,`name`:`s`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0}");
+    _says("szal_step_create", "{`name`:`s`,`description`:`d`,`timeout_ms`:5,`max_retries`:2,`retry_delay_ms`:7,`rollbackable`:true,`depends_on`:[`00000000-0000-0001-0000-000000000002`,5,`ABCDEF01-2345-6789-abcd-ef0123456789`]}",
+        "{`id`:`<id>`,`name`:`s`,`description`:`d`,`timeout_ms`:5,`max_retries`:2,`retry_delay_ms`:7,`backoff`:`Fixed`,`rollbackable`:true,`depends_on`:[`00000000-0000-0001-0000-000000000002`,`abcdef01-2345-6789-abcd-ef0123456789`],`trigger_mode`:`All`,`hardware`:0}");
+    _says("szal_step_create", "{`name`:``,`description`:1,`timeout_ms`:`5`,`max_retries`:`2`,`retry_delay_ms`:7,`rollbackable`:`x`,`depends_on`:`x`}",
+        "{`id`:`<id>`,`name`:``,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0}");
+    _says("szal_step_create", "{`name`:`s`,`timeout_ms`:0,`max_retries`:3,`rollbackable`:false,`depends_on`:[]}",
+        "{`id`:`<id>`,`name`:`s`,`description`:``,`timeout_ms`:0,`max_retries`:3,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0}");
+    _says("szal_step_create", "{`name`:`s`,`max_retries`:0,`retry_delay_ms`:9}",
+        "{`id`:`<id>`,`name`:`s`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:9,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0}");
+    _says("szal_step_create", "{`name`:`s`,`depends_on`:[`x`]}",
+        "!validation: invalid UUID: x");
+    _says("szal_step_create", "{`name`:`s`,`depends_on`:[`00000000-0000-0001-0000-00000000000g`]}",
+        "!validation: invalid UUID: 00000000-0000-0001-0000-00000000000g");
+    _says("szal_step_create", "{}",
+        "!validation: missing required field: name");
+    _says("szal_step_create", "{`name`:1}",
+        "!validation: missing required field: name");
+    _says("szal_step_validate", "{`step_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`s\\`,\\`description\\`:\\`d\\`,\\`timeout_ms\\`:5,\\`max_retries\\`:2,\\`retry_delay_ms\\`:7,\\`rollbackable\\`:true,\\`depends_on\\`:[\\`00000000-0000-0003-0000-000000000004\\`]}`}",
+        "valid: step 's' (id=00000000-0000-0001-0000-000000000002)");
+    _says("szal_step_validate", "{`step_json`:`{}`}",
+        "!validation: issues: name is empty");
+    _says("szal_step_validate", "{`step_json`:`{\\`name\\`:\\`s\\`}`}",
+        "valid: step 's' (id=<id>)");
+    _says("szal_step_validate", "{`step_json`:`{\\`timeout_ms\\`:0}`}",
+        "!validation: issues: name is empty, timeout_ms is zero");
+    _says("szal_step_validate", "{`step_json`:`{\\`name\\`:\\`s\\`,\\`timeout_ms\\`:0}`}",
+        "!validation: issues: timeout_ms is zero");
+    _says("szal_step_validate", "{`step_json`:`[]`}",
+        "!validation: issues: name is empty");
+    _says("szal_step_validate", "{`step_json`:`x`}",
+        "!validation: invalid JSON");
+    _says("szal_step_validate", "{}",
+        "!validation: missing required field: step_json");
+    _says("szal_step_validate", "{`step_json`:1}",
+        "!validation: missing required field: step_json");
+    _says("szal_step_inspect", "{`step_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`s\\`,\\`description\\`:\\`d\\`,\\`timeout_ms\\`:5,\\`max_retries\\`:2,\\`retry_delay_ms\\`:7,\\`rollbackable\\`:true,\\`depends_on\\`:[\\`00000000-0000-0003-0000-000000000004\\`]}`}",
+        "{`id`:`00000000-0000-0001-0000-000000000002`,`name`:`s`,`description`:`d`,`timeout_ms`:5,`max_retries`:2,`retry_delay_ms`:7,`rollbackable`:true,`dependency_count`:1,`depends_on`:[`00000000-0000-0003-0000-000000000004`]}");
+    _says("szal_step_inspect", "{`step_json`:`{}`}",
+        "{`id`:`<id>`,`name`:``,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`rollbackable`:false,`dependency_count`:0,`depends_on`:[]}");
+    _says("szal_step_inspect", "{`step_json`:`{\\`name\\`:\\`s\\`}`}",
+        "{`id`:`<id>`,`name`:`s`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`rollbackable`:false,`dependency_count`:0,`depends_on`:[]}");
+    _says("szal_step_inspect", "{`step_json`:`{\\`timeout_ms\\`:0}`}",
+        "{`id`:`<id>`,`name`:``,`description`:``,`timeout_ms`:0,`max_retries`:0,`retry_delay_ms`:1000,`rollbackable`:false,`dependency_count`:0,`depends_on`:[]}");
+    _says("szal_step_inspect", "{`step_json`:`{\\`name\\`:\\`s\\`,\\`timeout_ms\\`:0}`}",
+        "{`id`:`<id>`,`name`:`s`,`description`:``,`timeout_ms`:0,`max_retries`:0,`retry_delay_ms`:1000,`rollbackable`:false,`dependency_count`:0,`depends_on`:[]}");
+    _says("szal_step_inspect", "{`step_json`:`[]`}",
+        "{`id`:`<id>`,`name`:``,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`rollbackable`:false,`dependency_count`:0,`depends_on`:[]}");
+    _says("szal_step_inspect", "{`step_json`:`x`}",
+        "!validation: invalid JSON");
+    _says("szal_step_inspect", "{}",
+        "!validation: missing required field: step_json");
+    _says("szal_step_inspect", "{`step_json`:1}",
+        "!validation: missing required field: step_json");
+    return 0;
+}
+
+fn t_flow() {
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`sequential`}",
+        "{`id`:`<id>`,`name`:`f`,`description`:``,`mode`:`Sequential`,`steps`:[],`rollback_on_failure`:false,`timeout_ms`:null,`version`:1}");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`parallel`}",
+        "{`id`:`<id>`,`name`:`f`,`description`:``,`mode`:`Parallel`,`steps`:[],`rollback_on_failure`:false,`timeout_ms`:null,`version`:1}");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`dag`}",
+        "{`id`:`<id>`,`name`:`f`,`description`:``,`mode`:`Dag`,`steps`:[],`rollback_on_failure`:false,`timeout_ms`:null,`version`:1}");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`hierarchical`}",
+        "{`id`:`<id>`,`name`:`f`,`description`:``,`mode`:`Hierarchical`,`steps`:[],`rollback_on_failure`:false,`timeout_ms`:null,`version`:1}");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`Dag`}",
+        "!validation: missing or invalid mode");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:``}",
+        "!validation: missing or invalid mode");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`dag`,`rollback_on_failure`:true,`timeout_ms`:9,`steps`:[{`id`:`00000000-0000-0001-0000-000000000002`,`name`:`a`},5,{`id`:`00000000-0000-0001-0000-000000000003`,`name`:`b`,`step_type`:`t`,`config`:{`k`:1},`condition`:`x`,`depends_on`:[`00000000-0000-0001-0000-000000000002`],`trigger_mode`:`Any`,`backoff`:`Exponential`,`sub_steps`:[{`name`:`c`}],`hardware`:1}]}",
+        "{`id`:`<id>`,`name`:`f`,`description`:``,`mode`:`Dag`,`steps`:[{`id`:`00000000-0000-0001-0000-000000000002`,`name`:`a`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0},{`id`:`00000000-0000-0001-0000-000000000003`,`name`:`b`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Exponential`,`rollbackable`:false,`step_type`:`t`,`config`:{`k`:1},`condition`:`x`,`depends_on`:[`00000000-0000-0001-0000-000000000002`],`trigger_mode`:`Any`,`sub_steps`:[{`id`:`<id>`,`name`:`c`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0}],`hardware`:1}],`rollback_on_failure`:true,`timeout_ms`:9,`version`:1}");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`dag`,`rollback_on_failure`:false,`timeout_ms`:`9`,`steps`:`x`}",
+        "{`id`:`<id>`,`name`:`f`,`description`:``,`mode`:`Dag`,`steps`:[],`rollback_on_failure`:false,`timeout_ms`:null,`version`:1}");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:`dag`,`rollback_on_failure`:`x`}",
+        "{`id`:`<id>`,`name`:`f`,`description`:``,`mode`:`Dag`,`steps`:[],`rollback_on_failure`:false,`timeout_ms`:null,`version`:1}");
+    _says("szal_flow_create", "{`mode`:`dag`}",
+        "!validation: missing required field: name");
+    _says("szal_flow_create", "{`name`:`f`}",
+        "!validation: missing or invalid mode");
+    _says("szal_flow_create", "{`name`:`f`,`mode`:1}",
+        "!validation: missing or invalid mode");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Sequential\\`,\\`steps\\`:[]}`}",
+        "valid: flow 'f' (0 steps, mode=sequential)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Sequential\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`},{\\`id\\`:\\`00000000-0000-0001-0000-000000000003\\`,\\`name\\`:\\`b\\`}]}`}",
+        "valid: flow 'f' (2 steps, mode=sequential)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Sequential\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`},{\\`id\\`:\\`00000000-0000-0001-0000-000000000003\\`,\\`name\\`:\\`b\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}`}",
+        "!validation: validation failed: steps have dependencies but flow mode is sequential (use dag mode for dependencies)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Parallel\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`}]}`}",
+        "valid: flow 'f' (1 steps, mode=parallel)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Parallel\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}`}",
+        "!validation: validation failed: steps have dependencies but flow mode is parallel (use dag mode for dependencies)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`},{\\`id\\`:\\`00000000-0000-0001-0000-000000000003\\`,\\`name\\`:\\`b\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}`}",
+        "valid: flow 'f' (2 steps, mode=dag)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000003\\`]},{\\`id\\`:\\`00000000-0000-0001-0000-000000000003\\`,\\`name\\`:\\`b\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}`}",
+        "!validation: validation failed: f");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000004\\`]}]}`}",
+        "!validation: validation failed: step 'a' depends on non-existent step");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Hierarchical\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`}]}`}",
+        "valid: flow 'f' (1 steps, mode=hierarchical)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Hierarchical\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}`}",
+        "!validation: validation failed: steps have dependencies but flow mode is hierarchical (use dag mode for dependencies)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Hierarchical\\`,\\`steps\\`:[{\\`name\\`:\\`p\\`,\\`sub_steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000003\\`,\\`name\\`:\\`c\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}]}`}",
+        "!validation: validation failed: step 'c' has depends_on in hierarchical mode (use sub_steps for nesting)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`name\\`:\\`t\\`,\\`trigger_mode\\`:\\`Any\\`}]}`}",
+        "!validation: validation failed: step 't' has trigger_mode Any but no dependencies");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}`}",
+        "!validation: validation failed: f");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Other\\`,\\`steps\\`:[]}`}",
+        "valid: flow 'f' (0 steps, mode=sequential)");
+    _says("szal_flow_validate", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`}],\\`rollback_on_failure\\`:true,\\`timeout_ms\\`:7,\\`version\\`:3}`}",
+        "valid: flow 'f' (1 steps, mode=dag)");
+    _says("szal_flow_validate", "{`flow_json`:`{}`}",
+        "valid: flow '' (0 steps, mode=sequential)");
+    _says("szal_flow_validate", "{`flow_json`:`[]`}",
+        "valid: flow '' (0 steps, mode=sequential)");
+    _says("szal_flow_validate", "{`flow_json`:`x`}",
+        "!validation: invalid JSON");
+    _says("szal_flow_validate", "{}",
+        "!validation: missing required field: flow_json");
+    _says("szal_flow_validate", "{`flow_json`:1}",
+        "!validation: missing required field: flow_json");
+    _says("szal_flow_from_json", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`},{\\`id\\`:\\`00000000-0000-0001-0000-000000000003\\`,\\`name\\`:\\`b\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}]}`}",
+        "{`id`:`00000000-0000-0001-0000-000000000001`,`name`:`f`,`mode`:`dag`,`step_count`:2,`rollback_on_failure`:false,`timeout_ms`:null,`steps`:[{`id`:`00000000-0000-0001-0000-000000000002`,`name`:`a`,`depends_on`:[]},{`id`:`00000000-0000-0001-0000-000000000003`,`name`:`b`,`depends_on`:[`00000000-0000-0001-0000-000000000002`]}]}");
+    _says("szal_flow_from_json", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`}],\\`rollback_on_failure\\`:true,\\`timeout_ms\\`:7,\\`version\\`:3}`}",
+        "{`id`:`00000000-0000-0001-0000-000000000001`,`name`:`f`,`mode`:`dag`,`step_count`:1,`rollback_on_failure`:true,`timeout_ms`:7,`steps`:[{`id`:`00000000-0000-0001-0000-000000000002`,`name`:`a`,`depends_on`:[]}]}");
+    _says("szal_flow_from_json", "{`flow_json`:`{}`}",
+        "{`id`:`<id>`,`name`:``,`mode`:`sequential`,`step_count`:0,`rollback_on_failure`:false,`timeout_ms`:null,`steps`:[]}");
+    _says("szal_flow_from_json", "{`flow_json`:`x`}",
+        "!validation: invalid JSON");
+    _says("szal_flow_from_json", "{}",
+        "!validation: missing required field: flow_json");
+    _says("szal_flow_list_modes", "{}",
+        "[{`mode`:`sequential`,`description`:`Steps run one after another`},{`mode`:`parallel`,`description`:`Steps run concurrently with no dependencies`},{`mode`:`dag`,`description`:`Steps run based on dependency graph (Kahn's algorithm), with cycle detection`},{`mode`:`hierarchical`,`description`:`Manager step delegates to sub-steps dynamically`}]");
+    _says("szal_flow_add_step", "{`flow_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000001\\`,\\`name\\`:\\`f\\`,\\`mode\\`:\\`Dag\\`,\\`steps\\`:[{\\`id\\`:\\`00000000-0000-0001-0000-000000000002\\`,\\`name\\`:\\`a\\`}],\\`rollback_on_failure\\`:true,\\`timeout_ms\\`:7,\\`version\\`:3}`,`step_json`:`{\\`id\\`:\\`00000000-0000-0001-0000-000000000003\\`,\\`name\\`:\\`b\\`,\\`depends_on\\`:[\\`00000000-0000-0001-0000-000000000002\\`]}`}",
+        "{`id`:`00000000-0000-0001-0000-000000000001`,`name`:`f`,`description`:``,`mode`:`Dag`,`steps`:[{`id`:`00000000-0000-0001-0000-000000000002`,`name`:`a`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0},{`id`:`00000000-0000-0001-0000-000000000003`,`name`:`b`,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[`00000000-0000-0001-0000-000000000002`],`trigger_mode`:`All`,`hardware`:0}],`rollback_on_failure`:true,`timeout_ms`:7,`version`:3}");
+    _says("szal_flow_add_step", "{`flow_json`:`{}`,`step_json`:`{}`}",
+        "{`id`:`<id>`,`name`:``,`description`:``,`mode`:`Sequential`,`steps`:[{`id`:`<id>`,`name`:``,`description`:``,`timeout_ms`:30000,`max_retries`:0,`retry_delay_ms`:1000,`backoff`:`Fixed`,`rollbackable`:false,`depends_on`:[],`trigger_mode`:`All`,`hardware`:0}],`rollback_on_failure`:false,`timeout_ms`:null,`version`:1}");
+    _says("szal_flow_add_step", "{`flow_json`:`x`,`step_json`:`{}`}",
+        "!validation: invalid flow JSON");
+    _says("szal_flow_add_step", "{`flow_json`:`{}`,`step_json`:`x`}",
+        "!validation: invalid step JSON");
+    _says("szal_flow_add_step", "{`flow_json`:`{}`}",
+        "!validation: missing required field: step_json");
+    _says("szal_flow_add_step", "{`flow_json`:`x`}",
+        "!validation: missing required field: step_json");
+    _says("szal_flow_add_step", "{`step_json`:`{}`}",
+        "!validation: missing required field: flow_json");
+    return 0;
+}
+
+fn t_engine_tools() {
+    _says("szal_engine_create", "{}",
+        "{`max_concurrency`:16,`global_timeout_ms`:null}");
+    _says("szal_engine_create", "{`max_concurrency`:4,`global_timeout_ms`:9}",
+        "{`max_concurrency`:4,`global_timeout_ms`:9}");
+    _says("szal_engine_create", "{`max_concurrency`:`4`,`global_timeout_ms`:`9`}",
+        "{`max_concurrency`:16,`global_timeout_ms`:null}");
+    _says("szal_engine_create", "{`max_concurrency`:0,`global_timeout_ms`:0}",
+        "{`max_concurrency`:0,`global_timeout_ms`:0}");
+    _says("szal_result_inspect", "{`result_json`:`{\\`flow_name\\`:\\`f\\`,\\`success\\`:true,\\`rolled_back\\`:true,\\`total_duration_ms\\`:9,\\`steps\\`:[{\\`status\\`:\\`Completed\\`},{\\`status\\`:\\`Failed\\`},{\\`status\\`:\\`Completed\\`},{\\`status\\`:\\`Skipped\\`},{\\`status\\`:1},{},5]}`}",
+        "{`flow_name`:`f`,`success`:true,`rolled_back`:true,`total_duration_ms`:9,`step_count`:7,`completed`:2,`failed`:1}");
+    _says("szal_result_inspect", "{`result_json`:`{\\`flow_name\\`:1,\\`success\\`:1,\\`rolled_back\\`:\\`x\\`,\\`total_duration_ms\\`:\\`9\\`,\\`steps\\`:{}}`}",
+        "{`flow_name`:`unknown`,`success`:false,`rolled_back`:false,`total_duration_ms`:0,`step_count`:0,`completed`:0,`failed`:0}");
+    _says("szal_result_inspect", "{`result_json`:`{\\`success\\`:false,\\`rolled_back\\`:false}`}",
+        "{`flow_name`:`unknown`,`success`:false,`rolled_back`:false,`total_duration_ms`:0,`step_count`:0,`completed`:0,`failed`:0}");
+    _says("szal_result_inspect", "{`result_json`:`{}`}",
+        "{`flow_name`:`unknown`,`success`:false,`rolled_back`:false,`total_duration_ms`:0,`step_count`:0,`completed`:0,`failed`:0}");
+    _says("szal_result_inspect", "{`result_json`:`[]`}",
+        "{`flow_name`:`unknown`,`success`:false,`rolled_back`:false,`total_duration_ms`:0,`step_count`:0,`completed`:0,`failed`:0}");
+    _says("szal_result_inspect", "{`result_json`:`x`}",
+        "!validation: invalid JSON");
+    _says("szal_result_inspect", "{}",
+        "!validation: missing required field: result_json");
+    _says("szal_step_status_list", "{}",
+        "[{`status`:`pending`,`description`:`Step has not started`},{`status`:`running`,`description`:`Step is currently executing`},{`status`:`completed`,`description`:`Step finished successfully`},{`status`:`failed`,`description`:`Step execution failed`},{`status`:`skipped`,`description`:`Step was skipped`},{`status`:`rolled_back`,`description`:`Step was rolled back after failure`}]");
+    _says("szal_error_list", "{}",
+        "[{`error`:`StepFailed`,`description`:`A step failed with a specific reason`},{`error`:`StepTimeout`,`description`:`A step exceeded its timeout`},{`error`:`InvalidFlow`,`description`:`Flow configuration is invalid`},{`error`:`RetryExhausted`,`description`:`All retry attempts failed`},{`error`:`RollbackFailed`,`description`:`Rollback operation failed`},{`error`:`CycleDetected`,`description`:`DAG contains a cycle`}]");
+    return 0;
+}
+
+fn t_file_read() {
+    _says("szal_file_read", "{`path`:`szal_answers/a.txt`}",
+        "one two\nthree\n");
+    _says("szal_file_read", "{`path`:`szal_answers/a.txt`,`max_bytes`:7}",
+        "one two");
+    _says("szal_file_read", "{`path`:`szal_answers/a.txt`,`max_bytes`:0}",
+        "");
+    _says("szal_file_read", "{`path`:`szal_answers/a.txt`,`max_bytes`:14}",
+        "one two\nthree\n");
+    _says("szal_file_read", "{`path`:`szal_answers/a.txt`,`max_bytes`:13}",
+        "one two\nthree");
+    _says("szal_file_read", "{`path`:`szal_answers/a.txt`,`max_bytes`:100}",
+        "one two\nthree\n");
+    _says("szal_file_read", "{`path`:`szal_answers/a.txt`,`max_bytes`:`7`}",
+        "one two\nthree\n");
+    _says("szal_file_read", "{`path`:`szal_answers/utf8`,`max_bytes`:3}",
+        "caf");
+    _says("szal_file_read", "{`path`:`szal_answers/utf8`,`max_bytes`:4}",
+        "caf");
+    _says("szal_file_read", "{`path`:`szal_answers/utf8`,`max_bytes`:5}",
+        "café");
+    _says("szal_file_read", "{`path`:`szal_answers/bad`}",
+        "!io_error: failed to read $/szal_answers/bad: it is not UTF-8 text");
+    _says("szal_file_read", "{`path`:`szal_answers/bad`,`max_bytes`:1}",
+        "a");
+    _says("szal_file_read", "{`path`:`szal_answers/empty`}",
+        "");
+    _says("szal_file_read", "{`path`:`szal_answers/link`}",
+        "one two\nthree\n");
+    _says("szal_file_read", "{`path`:`szal_answers/d`}",
+        "!io_error: failed to read $/szal_answers/d");
+    _says("szal_file_read", "{`path`:`szal_answers/x`}",
+        "!io_error: failed to read $/szal_answers/x");
+    _says("szal_file_read", "{`path`:`szal_answers/gone`}",
+        "!io_error: failed to read $/szal_answers/gone");
+    _says("szal_file_read", "{`path`:`/etc/passwd`}",
+        "!permission_denied: path '/etc/passwd' is outside working directory");
+    _says("szal_file_read", "{`path`:`../x`}",
+        "!permission_denied: path '../x' is outside working directory");
+    _says("szal_file_read", "{`path`:`szal_answers/../../x`}",
+        "!permission_denied: path 'szal_answers/../../x' is outside working directory");
+    _says("szal_file_read", "{`path`:`szal_answers/d/../a.txt`}",
+        "one two\nthree\n");
+    _says("szal_file_read", "{`path`:1}",
+        "!validation: missing required field: path");
+    _says("szal_file_read", "{}",
+        "!validation: missing required field: path");
+    return 0;
+}
+
+fn t_file_write() {
+    _says("szal_file_write", "{`path`:`szal_answers/w`,`content`:`one`}",
+        "wrote 3 bytes to $/szal_answers/w");
+    _says("szal_file_read", "{`path`:`szal_answers/w`}",
+        "one");
+    _says("szal_file_write", "{`path`:`szal_answers/w`,`content`:`two`,`append`:true}",
+        "wrote 3 bytes to $/szal_answers/w");
+    _says("szal_file_read", "{`path`:`szal_answers/w`}",
+        "onetwo");
+    _says("szal_file_write", "{`path`:`szal_answers/w`,`content`:`+`,`append`:false}",
+        "wrote 1 bytes to $/szal_answers/w");
+    _says("szal_file_read", "{`path`:`szal_answers/w`}",
+        "+");
+    _says("szal_file_write", "{`path`:`szal_answers/w`,`content`:``,`append`:true}",
+        "wrote 0 bytes to $/szal_answers/w");
+    _says("szal_file_read", "{`path`:`szal_answers/w`}",
+        "+");
+    _says("szal_file_write", "{`path`:`szal_answers/w`,`content`:`é`,`append`:`x`}",
+        "wrote 2 bytes to $/szal_answers/w");
+    _says("szal_file_read", "{`path`:`szal_answers/w`}",
+        "é");
+    _says("szal_file_write", "{`path`:`szal_answers/w`,`content`:``}",
+        "wrote 0 bytes to $/szal_answers/w");
+    _says("szal_file_read", "{`path`:`szal_answers/w`}",
+        "");
+    _says("szal_file_write", "{`path`:`szal_answers/w`}",
+        "!validation: missing required field: content");
+    _says("szal_file_write", "{`content`:`x`}",
+        "!validation: missing required field: path");
+    _says("szal_file_write", "{`path`:`szal_answers/w`,`content`:1}",
+        "!validation: missing required field: content");
+    _says("szal_file_write", "{`path`:`/etc/szal_x`,`content`:`x`}",
+        "!permission_denied: path '/etc/szal_x' is outside working directory");
+    _says("szal_file_write", "{`path`:`../szal_x`,`content`:`x`}",
+        "!permission_denied: path '../szal_x' is outside working directory");
+    _says("szal_file_write", "{`path`:`szal_answers/no/x`,`content`:`x`}",
+        "!io_error: failed to write $/szal_answers/no/x");
+    _says("szal_file_write", "{`path`:`szal_answers/d`,`content`:`x`}",
+        "!io_error: failed to write $/szal_answers/d");
+    return 0;
+}
+
+fn t_dir_list() {
+    _says("szal_dir_list", "{`path`:`szal_answers/d`}",
+        "{`name`:`e`,`path`:`$/szal_answers/d/e`,`type`:`directory`} {`name`:`x`,`path`:`$/szal_answers/d/x`,`type`:`file`,`size`:3}");
+    _says("szal_dir_list", "{`path`:`szal_answers/d`,`recursive`:true}",
+        "{`name`:`e`,`path`:`$/szal_answers/d/e`,`type`:`directory`} {`name`:`x`,`path`:`$/szal_answers/d/x`,`type`:`file`,`size`:3} {`name`:`y`,`path`:`$/szal_answers/d/e/y`,`type`:`file`,`size`:1}");
+    _says("szal_dir_list", "{`path`:`szal_answers/d/`,`recursive`:false}",
+        "{`name`:`e`,`path`:`$/szal_answers/d/e`,`type`:`directory`} {`name`:`x`,`path`:`$/szal_answers/d/x`,`type`:`file`,`size`:3}");
+    _says("szal_dir_list", "{`path`:`szal_answers/d`,`recursive`:`x`}",
+        "{`name`:`e`,`path`:`$/szal_answers/d/e`,`type`:`directory`} {`name`:`x`,`path`:`$/szal_answers/d/x`,`type`:`file`,`size`:3}");
+    _says("szal_dir_list", "{`path`:`szal_answers/d`,`max_entries`:0}",
+        "");
+    _says("szal_dir_list", "{`path`:`szal_answers/d/e`,`max_entries`:1}",
+        "{`name`:`y`,`path`:`$/szal_answers/d/e/y`,`type`:`file`,`size`:1}");
+    _says("szal_dir_list", "{`path`:`szal_answers/d`,`recursive`:true,`max_entries`:3}",
+        "{`name`:`e`,`path`:`$/szal_answers/d/e`,`type`:`directory`} {`name`:`x`,`path`:`$/szal_answers/d/x`,`type`:`file`,`size`:3} {`name`:`y`,`path`:`$/szal_answers/d/e/y`,`type`:`file`,`size`:1}");
+    _says("szal_dir_list", "{`path`:`szal_answers/dlink`,`recursive`:true}",
+        "{`name`:`e`,`path`:`$/szal_answers/dlink/e`,`type`:`directory`} {`name`:`x`,`path`:`$/szal_answers/dlink/x`,`type`:`file`,`size`:3} {`name`:`y`,`path`:`$/szal_answers/dlink/e/y`,`type`:`file`,`size`:1}");
+    _says("szal_dir_list", "{`path`:`szal_answers/x`}",
+        "!io_error: failed to list $/szal_answers/x");
+    _says("szal_dir_list", "{`path`:`szal_answers/a.txt`}",
+        "!io_error: failed to list $/szal_answers/a.txt");
+    _says("szal_dir_list", "{`path`:`/etc`}",
+        "!permission_denied: path '/etc' is outside working directory");
+    _says("szal_dir_list", "{`path`:`..`}",
+        "!permission_denied: path '..' is outside working directory");
+    return 0;
+}
+
+fn t_file_stat_path_exists() {
+    _says("szal_file_stat", "{`path`:`szal_answers/a.txt`}",
+        "{`path`:`$/szal_answers/a.txt`,`type`:`file`,`size`:14,`readonly`:false,`modified`:`2020-01-02T03:04:05Z`}");
+    _says("szal_path_exists", "{`path`:`szal_answers/a.txt`}",
+        "{`path`:`$/szal_answers/a.txt`,`exists`:true,`is_file`:true,`is_dir`:false}");
+    _says("szal_file_stat", "{`path`:`szal_answers/utf8`}",
+        "{`path`:`$/szal_answers/utf8`,`type`:`file`,`size`:7,`readonly`:true,`modified`:`2020-01-02T03:04:05Z`}");
+    _says("szal_path_exists", "{`path`:`szal_answers/utf8`}",
+        "{`path`:`$/szal_answers/utf8`,`exists`:true,`is_file`:true,`is_dir`:false}");
+    _says("szal_path_exists", "{`path`:`szal_answers/d`}",
+        "{`path`:`$/szal_answers/d`,`exists`:true,`is_file`:false,`is_dir`:true}");
+    _says("szal_path_exists", "{`path`:`szal_answers/link`}",
+        "{`path`:`$/szal_answers/link`,`exists`:true,`is_file`:true,`is_dir`:false}");
+    _says("szal_path_exists", "{`path`:`szal_answers/gone`}",
+        "{`path`:`$/szal_answers/gone`,`exists`:false,`is_file`:false,`is_dir`:false}");
+    _says("szal_file_stat", "{`path`:`szal_answers/x`}",
+        "!io_error: failed to stat $/szal_answers/x");
+    _says("szal_path_exists", "{`path`:`szal_answers/x`}",
+        "{`path`:`$/szal_answers/x`,`exists`:false,`is_file`:false,`is_dir`:false}");
+    _says("szal_file_stat", "{`path`:`szal_answers/d/../a.txt`}",
+        "{`path`:`$/szal_answers/a.txt`,`type`:`file`,`size`:14,`readonly`:false,`modified`:`2020-01-02T03:04:05Z`}");
+    _says("szal_path_exists", "{`path`:`szal_answers/d/../a.txt`}",
+        "{`path`:`$/szal_answers/a.txt`,`exists`:true,`is_file`:true,`is_dir`:false}");
+    _says("szal_file_stat", "{`path`:`/etc`}",
+        "!permission_denied: path '/etc' is outside working directory");
+    _says("szal_file_stat", "{}",
+        "!validation: missing required field: path");
+    _says("szal_file_stat", "{`path`:1}",
+        "!validation: missing required field: path");
+    _says("szal_path_exists", "{`path`:`/etc`}",
+        "!permission_denied: path '/etc' is outside working directory");
+    _says("szal_path_exists", "{}",
+        "!validation: missing required field: path");
+    _says("szal_path_exists", "{`path`:1}",
+        "!validation: missing required field: path");
+    return 0;
+}
+
+fn t_git_status() {
+    _says("szal_git_status", "{`path`:`szal_answers/repo`}",
+        "{`branch`:`main`,`clean`:false,`modified`:2,`staged`:2,`untracked`:2}");
+    _says("szal_git_status", "{`path`:`szal_answers/clean`}",
+        "{`branch`:`main`,`clean`:true,`modified`:0,`staged`:0,`untracked`:0}");
+    _says("szal_git_status", "{`path`:`szal_answers/none`}",
+        "{`branch`:``,`clean`:true,`modified`:0,`staged`:0,`untracked`:0}");
+    _says("szal_git_status", "{`path`:`szal_answers/no`}",
+        "!io_error: git could not be started: its working directory cannot be entered (errno 2)");
+    return 0;
+}
+
+fn t_git_log() {
+    _says("szal_git_log", "{`path`:`szal_answers/repo`}",
+        "[{`hash`:`e00539c55dffcd0018ae50001c1da96f65cae510`,`short_hash`:`e00539c`,`author`:`Cid`,`email`:`Cid@example.org`,`date`:`2020-01-06T00:00:00+01:00`,`message`:`sixth`},{`hash`:`241ed1dcff7d3e07f6a6f4740f126297d436413b`,`short_hash`:`241ed1d`,`author`:`Ann`,`email`:`Ann@example.org`,`date`:`2020-01-05T00:00:00+01:00`,`message`:`fifth`},{`hash`:`d220e530febb886f57022cf38a574266d2f3ef8f`,`short_hash`:`d220e53`,`author`:`Cid`,`email`:`Cid@example.org`,`date`:`2020-01-04T00:00:00+01:00`,`message`:`fourth`},{`hash`:`59404715aaed45e7b422b414ab391db3f7458f60`,`short_hash`:`5940471`,`author`:`Cid`,`email`:`Cid@example.org`,`date`:`2020-01-03T00:00:00+01:00`,`message`:`third`},{`hash`:`50ef77181249a9fa8fc0a85f6a28679f7cfc841b`,`short_hash`:`50ef771`,`author`:`Bob`,`email`:`Bob@example.org`,`date`:`2020-01-02T00:00:00+01:00`,`message`:`second | with | four | bars | in it`},{`hash`:`ead872968dfe3fb28ce50a6854e6f7606f778a5c`,`short_hash`:`ead8729`,`author`:`Ann`,`email`:`Ann@example.org`,`date`:`2020-01-01T00:00:00+01:00`,`message`:`first`}]");
+    _says("szal_git_log", "{`path`:`szal_answers/repo`,`count`:2}",
+        "[{`hash`:`e00539c55dffcd0018ae50001c1da96f65cae510`,`short_hash`:`e00539c`,`author`:`Cid`,`email`:`Cid@example.org`,`date`:`2020-01-06T00:00:00+01:00`,`message`:`sixth`},{`hash`:`241ed1dcff7d3e07f6a6f4740f126297d436413b`,`short_hash`:`241ed1d`,`author`:`Ann`,`email`:`Ann@example.org`,`date`:`2020-01-05T00:00:00+01:00`,`message`:`fifth`}]");
+    _says("szal_git_log", "{`path`:`szal_answers/repo`,`count`:0}",
+        "[]");
+    _says("szal_git_log", "{`path`:`szal_answers/repo`,`count`:101}",
+        "[{`hash`:`e00539c55dffcd0018ae50001c1da96f65cae510`,`short_hash`:`e00539c`,`author`:`Cid`,`email`:`Cid@example.org`,`date`:`2020-01-06T00:00:00+01:00`,`message`:`sixth`},{`hash`:`241ed1dcff7d3e07f6a6f4740f126297d436413b`,`short_hash`:`241ed1d`,`author`:`Ann`,`email`:`Ann@example.org`,`date`:`2020-01-05T00:00:00+01:00`,`message`:`fifth`},{`hash`:`d220e530febb886f57022cf38a574266d2f3ef8f`,`short_hash`:`d220e53`,`author`:`Cid`,`email`:`Cid@example.org`,`date`:`2020-01-04T00:00:00+01:00`,`message`:`fourth`},{`hash`:`59404715aaed45e7b422b414ab391db3f7458f60`,`short_hash`:`5940471`,`author`:`Cid`,`email`:`Cid@example.org`,`date`:`2020-01-03T00:00:00+01:00`,`message`:`third`},{`hash`:`50ef77181249a9fa8fc0a85f6a28679f7cfc841b`,`short_hash`:`50ef771`,`author`:`Bob`,`email`:`Bob@example.org`,`date`:`2020-01-02T00:00:00+01:00`,`message`:`second | with | four | bars | in it`},{`hash`:`ead872968dfe3fb28ce50a6854e6f7606f778a5c`,`short_hash`:`ead8729`,`author`:`Ann`,`email`:`Ann@example.org`,`date`:`2020-01-01T00:00:00+01:00`,`message`:`first`}]");
+    _says("szal_git_log", "{`path`:`szal_answers/clean`,`count`:`x`}",
+        "[{`hash`:`04e06f2ed4d252ce2cefaafd5c32d85ff6d546ec`,`short_hash`:`04e06f2`,`author`:`Ann`,`email`:`Ann@example.org`,`date`:`2020-01-01T00:00:00+01:00`,`message`:`only`}]");
+    _says("szal_git_log", "{`path`:`szal_answers/no`}",
+        "!io_error: git could not be started: its working directory cannot be entered (errno 2)");
+    return 0;
+}
+
+fn t_git_diff() {
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`}",
+        "diff --git a/g b/g\nindex 247c4ab..affaa5b 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g2\n+g3\ndiff --git a/h b/h\ndeleted file mode 100644\nindex 6e9f0da..0000000\n--- a/h\n+++ /dev/null\n@@ -1 +0,0 @@\n-h");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`staged`:true}",
+        "diff --git a/g b/g\nindex 01058d8..247c4ab 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g\n+g2\ndiff --git a/s b/s\nnew file mode 100644\nindex 0000000..b478595\n--- /dev/null\n+++ b/s\n@@ -0,0 +1 @@\n+s");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`staged`:false}",
+        "diff --git a/g b/g\nindex 247c4ab..affaa5b 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g2\n+g3\ndiff --git a/h b/h\ndeleted file mode 100644\nindex 6e9f0da..0000000\n--- a/h\n+++ /dev/null\n@@ -1 +0,0 @@\n-h");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`staged`:`x`}",
+        "diff --git a/g b/g\nindex 247c4ab..affaa5b 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g2\n+g3\ndiff --git a/h b/h\ndeleted file mode 100644\nindex 6e9f0da..0000000\n--- a/h\n+++ /dev/null\n@@ -1 +0,0 @@\n-h");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`stat_only`:true}",
+        " g | 2 +-\n h | 1 -\n 2 files changed, 1 insertion(+), 2 deletions(-)");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`stat_only`:false}",
+        "diff --git a/g b/g\nindex 247c4ab..affaa5b 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g2\n+g3\ndiff --git a/h b/h\ndeleted file mode 100644\nindex 6e9f0da..0000000\n--- a/h\n+++ /dev/null\n@@ -1 +0,0 @@\n-h");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`stat_only`:`x`}",
+        "diff --git a/g b/g\nindex 247c4ab..affaa5b 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g2\n+g3\ndiff --git a/h b/h\ndeleted file mode 100644\nindex 6e9f0da..0000000\n--- a/h\n+++ /dev/null\n@@ -1 +0,0 @@\n-h");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`staged`:true,`stat_only`:true}",
+        " g | 2 +-\n s | 1 +\n 2 files changed, 2 insertions(+), 1 deletion(-)");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`ref1`:`HEAD~1`}",
+        "diff --git a/f b/f\nindex 7d8e823..9d010f8 100644\n--- a/f\n+++ b/f\n@@ -2,5 +2,5 @@\n 2c\n 3c\n 4a\n-5\n+5c\n 6\ndiff --git a/g b/g\nindex 01058d8..affaa5b 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g\n+g3\ndiff --git a/h b/h\ndeleted file mode 100644\nindex 6e9f0da..0000000\n--- a/h\n+++ /dev/null\n@@ -1 +0,0 @@\n-h\ndiff --git a/s b/s\nnew file mode 100644\nindex 0000000..b478595\n--- /dev/null\n+++ b/s\n@@ -0,0 +1 @@\n+s");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`ref1`:`HEAD~2`,`ref2`:`HEAD~1`}",
+        "diff --git a/f b/f\nindex bb91a88..7d8e823 100644\n--- a/f\n+++ b/f\n@@ -1,6 +1,6 @@\n 1b\n 2c\n 3c\n-4\n+4a\n 5\n 6");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`ref1`:`HEAD~1`,`ref2`:5,`stat_only`:true}",
+        " f | 2 +-\n g | 2 +-\n h | 1 -\n s | 1 +\n 4 files changed, 3 insertions(+), 3 deletions(-)");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`ref1`:`-x`}",
+        "!permission_denied: invalid ref: '-x' — must not start with '-'");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`ref1`:`HEAD`,`ref2`:`-x`}",
+        "!permission_denied: invalid ref: '-x' — must not start with '-'");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`ref2`:`HEAD`}",
+        "diff --git a/g b/g\nindex 247c4ab..affaa5b 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g2\n+g3\ndiff --git a/h b/h\ndeleted file mode 100644\nindex 6e9f0da..0000000\n--- a/h\n+++ /dev/null\n@@ -1 +0,0 @@\n-h");
+    _says("szal_git_diff", "{`path`:`szal_answers/repo`,`ref1`:`HEAD`,`staged`:true,`stat_only`:true}",
+        " g | 2 +-\n s | 1 +\n 2 files changed, 2 insertions(+), 1 deletion(-)");
+    _says("szal_git_diff", "{`path`:`szal_answers/clean`}",
+        "no changes");
+    _says("szal_git_diff", "{`path`:`szal_answers/clean`,`ref1`:``}",
+        "!io_error: fatal: *");
+    _says("szal_git_diff", "{`path`:`szal_answers/no`}",
+        "!io_error: git could not be started: its working directory cannot be entered (errno 2)");
+    return 0;
+}
+
+fn t_git_branch_git_blame() {
+    _says("szal_git_branch", "{`path`:`szal_answers/repo`}",
+        "{`current`:`main`,`branches`:[`main`,`side`],`count`:2}");
+    _says("szal_git_branch", "{`path`:`szal_answers/repo`,`all`:true}",
+        "{`current`:`main`,`branches`:[`main`,`side`,`origin/main`],`count`:3}");
+    _says("szal_git_branch", "{`path`:`szal_answers/repo`,`all`:false}",
+        "{`current`:`main`,`branches`:[`main`,`side`],`count`:2}");
+    _says("szal_git_branch", "{`path`:`szal_answers/repo`,`all`:`x`}",
+        "{`current`:`main`,`branches`:[`main`,`side`],`count`:2}");
+    _says("szal_git_branch", "{`path`:`szal_answers/none`}",
+        "{`current`:``,`branches`:[],`count`:0}");
+    _says("szal_git_branch", "{`path`:`szal_answers/no`}",
+        "!io_error: git could not be started: its working directory cannot be entered (errno 2)");
+    _says("szal_git_blame", "{`path`:`szal_answers/repo`,`file`:`f`}",
+        "{`file`:`f`,`total_lines`:6,`authors`:[{`name`:`Cid`,`lines`:3},{`name`:`Ann`,`lines`:2},{`name`:`Bob`,`lines`:1}]}");
+    _says("szal_git_blame", "{`path`:`szal_answers/repo`,`file`:`g`}",
+        "{`file`:`g`,`total_lines`:1,`authors`:[{`name`:`Not Committed Yet`,`lines`:1}]}");
+    _says("szal_git_blame", "{`path`:`szal_answers/repo`}",
+        "!validation: missing required field: file");
+    _says("szal_git_blame", "{`path`:`szal_answers/repo`,`file`:`-f`}",
+        "!permission_denied: file must not start with '-'");
+    _says("szal_git_blame", "{`path`:`szal_answers/repo`,`file`:`../f`}",
+        "!permission_denied: file must not contain '..'");
+    _says("szal_git_blame", "{`path`:`szal_answers/repo`,`file`:``}",
+        "!io_error: fatal: *");
+    return 0;
+}
+
+fn t_exec() {
+    _says("szal_exec", "{`command`:`echo`,`args`:[`a`,`b c`]}",
+        "{`exit_code`:0,`stdout`:`a b c\\n`,`stderr`:``,`success`:true}");
+    _says("szal_exec", "{`command`:`echo`}",
+        "{`exit_code`:0,`stdout`:`\\n`,`stderr`:``,`success`:true}");
+    _says("szal_exec", "{`command`:`echo`,`args`:`a`}",
+        "{`exit_code`:0,`stdout`:`\\n`,`stderr`:``,`success`:true}");
+    _says("szal_exec", "{`command`:`echo`,`args`:[`a`,1,null,`b`,[`c`]]}",
+        "{`exit_code`:0,`stdout`:`a b\\n`,`stderr`:``,`success`:true}");
+    _says("szal_exec", "{`command`:`false`}",
+        "{`exit_code`:1,`stdout`:``,`stderr`:``,`success`:false}");
+    _says("szal_exec", "{`command`:`sh`,`args`:[`-c`,`echo x; echo y >&2; exit 3`]}",
+        "{`exit_code`:3,`stdout`:`x\\n`,`stderr`:`y\\n`,`success`:false}");
+    _says("szal_exec", "{`command`:`sh`,`args`:[`-c`,`kill -9 $$`]}",
+        "{`exit_code`:-1,`stdout`:``,`stderr`:``,`success`:false}");
+    _says("szal_exec", "{`command`:`pwd`,`cwd`:`szal_answers`}",
+        "{`exit_code`:0,`stdout`:`$/szal_answers\\n`,`stderr`:``,`success`:true}");
+    _says("szal_exec", "{`command`:`pwd`,`cwd`:1}",
+        "{`exit_code`:0,`stdout`:`$\\n`,`stderr`:``,`success`:true}");
+    _says("szal_exec", "{`command`:`pwd`,`cwd`:`..`}",
+        "!permission_denied: path '..' is outside working directory");
+    _says("szal_exec", "{`command`:`pwd`,`cwd`:`szal_answers/x`}",
+        "!io_error: command failed: pwd could not be started: its working directory cannot be entered (errno 2)");
+    _says("szal_exec", "{`command`:`pwd`,`cwd`:`szal_answers/a.txt`}",
+        "!io_error: command failed: pwd could not be started: its working directory cannot be entered (errno 20)");
+    _says("szal_exec", "{`command`:`szal_no_such`}",
+        "!io_error: command failed: szal_no_such not found");
+    _says("szal_exec", "{`command`:`/bin/sh`}",
+        "!permission_denied: command must be a plain executable name, not a path — use PATH lookup");
+    _says("szal_exec", "{`command`:`../sh`}",
+        "!permission_denied: command must be a plain executable name, not a path — use PATH lookup");
+    _says("szal_exec", "{`command`:`a..b`}",
+        "!permission_denied: command must be a plain executable name, not a path — use PATH lookup");
+    _says("szal_exec", "{`command`:`a/b`}",
+        "!permission_denied: command must be a plain executable name, not a path — use PATH lookup");
+    _says("szal_exec", "{`command`:``}",
+        "!io_error: command failed:  could not be started: the kernel refused to run it (errno 13)");
+    _says("szal_exec", "{`command`:1}",
+        "!validation: missing required field: command");
+    _says("szal_exec", "{`command`:`sh`,`args`:[`-c`,`echo ok`],`timeout_ms`:5000}",
+        "{`exit_code`:0,`stdout`:`ok\\n`,`stderr`:``,`success`:true}");
+    _says("szal_exec", "{}",
+        "!validation: missing required field: command");
+    return 0;
+}
+
+fn t_port_check_dns_lookup_which() {
+    _says("szal_port_check", "{`host`:`1.2.3`,`port`:1}",
+        "{`host`:`1.2.3`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`a.b.c.d`,`port`:1}",
+        "{`host`:`a.b.c.d`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`256.0.0.1`,`port`:1}",
+        "{`host`:`256.0.0.1`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`0.0.0.256`,`port`:1}",
+        "{`host`:`0.0.0.256`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`1..2.3`,`port`:1}",
+        "{`host`:`1..2.3`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`.1.2.3`,`port`:1}",
+        "{`host`:`.1.2.3`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`1.2.3.`,`port`:1}",
+        "{`host`:`1.2.3.`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`1.2.3.4.5`,`port`:1}",
+        "{`host`:`1.2.3.4.5`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`1.2.3.4.`,`port`:1}",
+        "{`host`:`1.2.3.4.`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:``,`port`:1}",
+        "{`host`:``,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`127.0.0.1:1`,`port`:1}",
+        "{`host`:`127.0.0.1:1`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:`1:2.3.4`,`port`:1}",
+        "{`host`:`1:2.3.4`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`port`:1}",
+        "{`host`:`127.0.0.1`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`host`:1,`port`:1}",
+        "{`host`:`127.0.0.1`,`port`:1,`open`:false}");
+    _says("szal_port_check", "{`port`:65536}",
+        "!validation: port 65536 out of range (0-65535)");
+    _says("szal_port_check", "{`port`:65535,`host`:`x`}",
+        "{`host`:`x`,`port`:65535,`open`:false}");
+    _says("szal_port_check", "{`port`:-1}",
+        "!validation: missing required field: port");
+    _says("szal_port_check", "{`port`:`1`}",
+        "!validation: missing required field: port");
+    _says("szal_port_check", "{}",
+        "!validation: missing required field: port");
+    _says("szal_dns_lookup", "{}",
+        "!validation: missing required field: hostname");
+    _says("szal_dns_lookup", "{`hostname`:1}",
+        "!validation: missing required field: hostname");
+    _says("szal_dns_lookup", "{`hostname`:`-h`}",
+        "!io_error: DNS lookup failed for -h");
+    _says("szal_which", "{}",
+        "!validation: missing required field: command");
+    _says("szal_which", "{`command`:1}",
+        "!validation: missing required field: command");
+    return 0;
+}
+
+# The numbers of UUIDs and of random bytes, on both sides of what is given at most.
+fn _uuids(args) {
+    var text = str_from(_answer("szal_uuid", args));
+    return bayan_json_v_arr_len(bayan_json_v_parse(text));
+}
+fn _commits(args) { return _times(str_from(_answer("szal_git_log", args)), "\"short_hash\""); }
+fn _token(args) { return strlen(_answer("szal_random_token", args)); }
+fn t_counts() {
+    assert_eq(_uuids("{\"count\":99}"), 99, "99 UUIDs");
+    assert_eq(_uuids("{\"count\":100}"), 100, "100");
+    assert_eq(_uuids("{\"count\":101}"), 100, "and no more");
+    assert_eq(_commits("{\"path\":\"szal_answers/many\",\"count\":99}"), 99, "99 commits of 102");
+    assert_eq(_commits("{\"path\":\"szal_answers/many\",\"count\":100}"), 100, "100");
+    assert_eq(_commits("{\"path\":\"szal_answers/many\",\"count\":101}"), 100, "and no more");
+    assert_eq(_commits("{\"path\":\"szal_answers/many\"}"), 10, "10 when none are asked for");
+    assert_eq(_token("{\"bytes\":0}"), 0, "no random bytes");
+    assert_eq(_token("{\"bytes\":1}"), 2, "one");
+    assert_eq(_token("{}"), 64, "32 when none are asked for");
+    assert_eq(_token("{\"bytes\":255}"), 510, "255");
+    assert_eq(_token("{\"bytes\":256}"), 512, "256");
+    assert_eq(_token("{\"bytes\":257}"), 512, "and no more");
+    return 0;
+}
+
+# szal_server_info names the version there is.
+fn t_server_info() {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{`name`:`szal`,`version`:`");
+    str_builder_add_cstr(sb, SZAL_VERSION);
+    str_builder_add_cstr(sb, "`,`description`:`Workflow engine — step/flow execution with branching, retry, rollback, ");
+    str_builder_add_cstr(sb, "and parallel stages`,`mcp_backend`:`bote`,`capabilities`:{`execution_modes`:");
+    str_builder_add_cstr(sb, "[`sequential`,`parallel`,`dag`,`hierarchical`],`features`:");
+    str_builder_add_cstr(sb, "[`retry`,`rollback`,`timeout`,`dag_cycle_detection`,`state_machine`]}}");
+    return _says("szal_server_info", "{}", str_cstr(str_builder_build(sb)));
+}
+
+# What depends on the machine: a directory's size, and git's own words.
+fn t_loose() {
+    var r = str_from(_answer("szal_file_stat", "{\"path\":\"szal_answers/d\"}"));
+    assert(str_starts_with(r, str_from(_quoted("{`path`:`$/szal_answers/d`,`type`:`directory`,`size`:"))) == 1, "a directory");
+    assert(str_ends_with(r, str_from(_quoted(",`readonly`:false,`modified`:`2020-01-02T03:04:05Z`}"))) == 1, "and its time");
+    r = str_from(_answer("szal_file_stat", "{\"path\":\"szal_answers/link\"}"));
+    assert(str_contains(r, str_from(_quoted("`type`:`symlink`,`size`:5,"))) == 1, "a link is told as one, 5 bytes long");
+    r = str_from(_answer("szal_file_stat", "{\"path\":\"szal_answers/gone\"}"));
+    assert(str_contains(r, str_from(_quoted("`type`:`symlink`,`size`:7,"))) == 1, "also when it leads nowhere");
+    # One of the two entries, whichever is read first, and with it all that may be listed.
+    r = str_from(_answer("szal_dir_list", "{\"path\":\"szal_answers/d\",\"max_entries\":1,\"recursive\":true}"));
+    assert_eq(_times(r, "\"name\""), 1, "one entry");
+    r = str_from(_answer("szal_dir_list", "{\"path\":\"szal_answers/d\",\"max_entries\":2,\"recursive\":true}"));
+    assert_eq(_times(r, "\"name\""), 2, "two");
+    r = str_from(_answer("szal_dir_list", "{}"));
+    assert(str_contains(r, str_from("\"name\":\"szal_answers\"")) == 1, "the working directory when none is named");
+    # 25 directories in one another: the first 20 levels below the one that is listed.
+    r = str_from(_answer("szal_dir_list", "{\"path\":\"szal_answers/deep\",\"recursive\":true}"));
+    assert_eq(_times(r, "\"name\""), 21, "no deeper than that");
+    return 0;
+}
+fn _times(s, what) {
+    var n = strlen(what);
+    var i = 0;
+    var count = 0;
+    while (i + n <= str_len(s)) {
+        if (memeq(str_data(s) + i, what, n) == 1) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn main() {
+    alloc_init();
+    # New blocks are full of one byte, not of zeros, and what is written past the end of one is seen.
+    fl_poison_enable();
+    if (_shell(_fixture()) != 0) {
+        assert(0, "the files and the repositories are made");
+        return assert_summary();
+    }
+    test_group("szal_uuid, szal_base64");
+    t_uuid_base64();
+    test_group("szal_sha256, szal_md5");
+    t_sha256_md5();
+    test_group("szal_cwd, szal_env_get");
+    t_cwd_env_get();
+    test_group("szal_state_*");
+    t_state();
+    test_group("szal_json_path");
+    t_json_path();
+    test_group("szal_json_diff");
+    t_json_diff();
+    test_group("szal_json_validate");
+    t_json_validate();
+    test_group("szal_template_render");
+    t_template_render();
+    test_group("szal_wc");
+    t_wc();
+    test_group("szal_text_replace");
+    t_text_replace();
+    test_group("szal_text_split, szal_text_join");
+    t_text_split_text_join();
+    test_group("szal_base_convert");
+    t_base_convert();
+    test_group("szal_byte_format");
+    t_byte_format();
+    test_group("szal_duration_format");
+    t_duration_format();
+    test_group("szal_math_eval");
+    t_math_eval();
+    test_group("szal_url_encode");
+    t_url_encode();
+    test_group("szal_step_*");
+    t_step();
+    test_group("szal_flow_*");
+    t_flow();
+    test_group("the engine tools");
+    t_engine_tools();
+    test_group("szal_file_read");
+    t_file_read();
+    test_group("szal_file_write");
+    t_file_write();
+    test_group("szal_dir_list");
+    t_dir_list();
+    test_group("szal_file_stat, szal_path_exists");
+    t_file_stat_path_exists();
+    test_group("szal_git_status");
+    t_git_status();
+    test_group("szal_git_log");
+    t_git_log();
+    test_group("szal_git_diff");
+    t_git_diff();
+    test_group("szal_git_branch, szal_git_blame");
+    t_git_branch_git_blame();
+    test_group("szal_exec");
+    t_exec();
+    test_group("szal_port_check, szal_dns_lookup, szal_which");
+    t_port_check_dns_lookup_which();
+    test_group("how many");
+    t_counts();
+    test_group("szal_server_info");
+    t_server_info();
+    test_group("what depends on the machine");
+    t_loose();
+    assert_eq(_shell("rm -rf szal_answers"), 0, "the files are gone");
+    test_group("what the calls leave behind");
+    assert_eq(_kept, 0, "calls that kept a block");
+    assert_eq(_open, 0, "calls that kept a descriptor");
+    assert_eq(fl_poison_violations(), 0, "blocks that were written past their ends");
+    assert_eq(poison_sweep(), 0, "also among those that are still in use");
+    var rc = assert_summary();
+    return rc;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

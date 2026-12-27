@@ -4,20 +4,21 @@
 #   cyrius build --strict --no-deps fuzz/flow_validate.fcyr build/fuzz_flow_validate && ./build/fuzz_flow_validate
 #
 # flow_validate is the gate every workflow passes through before it executes, and its core is a
-# hand-ported three-colour DFS over depends_on edges keyed by 36-char UUID strings. A DFS cycle
+# hand-written cycle check over depends_on edges (through 2.4.0 a three-colour DFS keyed by UUID
+# strings, from 2.4.1 a peel-off over the sorted ids). A cycle
 # check is exactly the kind of code that works on the shapes someone thought to write a test for
 # (a<->b, a diamond) and fails on the shapes nobody did — a self-loop, a back edge into the
 # middle of a chain, two disjoint components where only the second one cycles.
 #
-# So the central property here is DIFFERENTIAL: this harness contains its own cycle detector,
-# a Kahn peel-off written from a different algorithm (iterative removal of nodes with no
-# unresolved dependencies, no recursion, no hashing, indices instead of UUID keys). For any
-# random graph, flow_validate must agree with it. Two independent implementations disagreeing
-# is a real bug in one of them; both being wrong the same way is far less likely than one being
-# wrong alone.
+# So the central property here is DIFFERENTIAL: this harness contains two cycle detectors of its
+# own, a Kahn peel-off over indices (rounds over the whole edge list, no queue, no ids) and the
+# transitive closure of the graph (a cycle is a node that reaches itself), which has nothing in
+# common with a peel-off. For any random graph, flow_validate must agree with both. Two independent
+# implementations disagreeing is a real bug in one of them; both being wrong the same way is far less
+# likely than one being wrong alone.
 #
 # Properties:
-#   1. differential cycles   is_ok(flow_validate) == acyclic(Kahn)     on random graphs
+#   1. differential cycles   is_ok(flow_validate) == acyclic(Kahn) == acyclic(closure)  on random graphs
 #   2. cycle error shape     a cycle is Err(SZAL_ERR_CYCLE) with the FLOW NAME as the detail
 #   3. determinism           validating the same flow twice agrees
 #   4. acyclic construction  a graph with only descending edges always validates
@@ -59,14 +60,13 @@ include "fuzz/fuzz_util.cyr"
 enum FzFlow { FZ_SEED = 0x0F10DA65; FZ_MAX_STEPS = 12; }
 
 # ---------------------------------------------------------------------------
-# The reference cycle detector — deliberately NOT the algorithm under test
+# The reference cycle detectors
 # ---------------------------------------------------------------------------
-# flow.cyr uses a recursive three-colour DFS over hashmap-keyed UUID strings. This is an
-# iterative Kahn peel-off over integer indices: repeatedly delete any node all of whose
-# dependencies have already been deleted. If every node is eventually deleted the graph is
-# acyclic; whatever remains is inside (or reachable into) a cycle. Different traversal order,
-# different data structures, no recursion, no hashing — so the two can only agree by both being
-# right about the graph.
+# The first is an iterative Kahn peel-off over integer indices: repeatedly delete any node all of
+# whose dependencies have already been deleted. If every node is eventually deleted the graph is
+# acyclic; whatever remains is inside (or reachable into) a cycle. flow.cyr peels off as well since
+# 2.4.1, with a queue, over ids it finds by halving; so the second is deliberately NOT that algorithm:
+# it computes which node reaches which (Warshall), and looks for one that reaches itself.
 #
 # The graph is passed as a flat edge list: `edges` is a vec holding 2*m entries
 # [from0, to0, from1, to1, ...] where "from depends on to". Same list is fed to the FlowDef, so
@@ -110,6 +110,38 @@ fn fz_kahn_acyclic(n, edges) {
     }
     if (remaining == 0) { return 1; }
     return 0;
+}
+
+# The same answer from the transitive closure: reach[i] is a bit mask of the nodes that i reaches.
+fn fz_closure_acyclic(n, edges) {
+    var reach = alloc(n * 8);
+    var i = 0;
+    while (i < n) {
+        store64(reach + i * 8, 0);
+        i = i + 1;
+    }
+    var e = 0;
+    while (e < vec_len(edges)) {
+        var at = reach + vec_get(edges, e) * 8;
+        store64(at, load64(at) | (1 << vec_get(edges, e + 1)));
+        e = e + 2;
+    }
+    var via = 0;
+    while (via < n) {
+        i = 0;
+        while (i < n) {
+            var mask = load64(reach + i * 8);
+            if (((mask >> via) & 1) == 1) { store64(reach + i * 8, mask | load64(reach + via * 8)); }
+            i = i + 1;
+        }
+        via = via + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (((load64(reach + i * 8) >> i) & 1) == 1) { return 0; }
+        i = i + 1;
+    }
+    return 1;
 }
 
 # ---------------------------------------------------------------------------
@@ -205,13 +237,13 @@ fn fz_from_json(js) {
 
 # --- 1/2/3/6: random graphs vs the reference detector ----------------------------------------
 fn fz_differential() {
-    fz_group("cycles: flow_validate agrees with an independent Kahn peel-off");
+    fz_group("cycles: flow_validate agrees with an independent Kahn peel-off and with the closure");
     var i = 0;
     while (i < 2500) {
         var n = fz_rand_range(1, FZ_MAX_STEPS);
         # Sweep density: sparse graphs are almost always acyclic, dense ones almost never, and
         # the interesting disagreements live in the middle. Self-loops are allowed a third of
-        # the time (property 6 — the shape a hand-written DFS most often gets wrong).
+        # the time (property 6 — the shape a hand-written check most often gets wrong).
         var density = fz_rand_range(2, 40);
         var allow_self = 0;
         if (fz_rand_below(3) == 0) { allow_self = 1; }
@@ -219,6 +251,7 @@ fn fz_differential() {
         var name = fz_cat_int("flow", i);
         var f = fz_build_flow(name, FLOW_DAG, n, edges);
         var acyclic = fz_kahn_acyclic(n, edges);
+        fz_check(fz_closure_acyclic(n, edges) == acyclic, "the two references agree", name);
         var v = fz_verdict(f);
         # (1) The differential property. All edges reference real steps and no trigger mode is
         # set, so for FLOW_DAG the ONLY thing validate can object to is a cycle.
@@ -233,7 +266,7 @@ fn fz_differential() {
                     "the cycle detail is the flow name", name);
             }
         }
-        # (3) No hidden state between calls: the hashmaps are rebuilt per call, so a second
+        # (3) No hidden state between calls: the order of the ids is made per call, so a second
         # validate must reach the same verdict.
         fz_check(fz_verdict(f) == v, "validation is deterministic", name);
         i = i + 1;
@@ -254,6 +287,7 @@ fn fz_acyclic_by_construction() {
         var name = fz_cat_int("desc", i);
         var f = fz_build_flow(name, FLOW_DAG, n, edges);
         fz_check(fz_kahn_acyclic(n, edges) == 1, "the reference agrees it is acyclic", name);
+        fz_check(fz_closure_acyclic(n, edges) == 1, "so does the closure", name);
         fz_check(fz_verdict(f) == 0, "a descending-edge DAG validates", name);
         i = i + 1;
     }
@@ -501,7 +535,7 @@ fn fz_json_roundtrip() {
     # semantics for every field. That is the accepted port-wide divergence in
     # docs/development/parity-notes.md §3 (Rust serde would error with "invalid type: sequence,
     # expected struct FlowDef"). Asserted here rather than omitted so the divergence is pinned:
-    # if _flow_from_v ever starts rejecting these, this harness says so instead of some consumer
+    # if _flow_from_v_a ever starts rejecting these, this harness says so instead of some consumer
     # discovering it at runtime.
     var arr = fz_from_json(str_from("[1,2,3]"));
     if (fz_check(arr != 0, "a JSON array deserializes to a default flow (parity-notes §3)",

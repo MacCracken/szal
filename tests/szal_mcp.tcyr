@@ -57,6 +57,13 @@ fn t_result_error_typed() {
     var v = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("bad"));
     assert(str_contains(v, str_from("\"error_code\":\"validation\"")), "typed code validation");
     assert(str_contains(v, str_from("\"retryable\":false")), "validation not retryable");
+    # A number that is no code is an internal error, never a success.
+    v = szal_result_error_typed(0 - 1, str_from("odd"));
+    assert(str_contains(v, str_from("\"error_code\":\"internal\"")), "-1");
+    v = szal_result_error_typed(0 - 2, str_from("odd"));
+    assert(str_contains(v, str_from("\"error_code\":\"internal\"")), "-2");
+    v = szal_result_error_typed(99, str_from("odd"));
+    assert(str_contains(v, str_from("\"error_code\":\"internal\"")), "99");
     return 0;
 }
 # content[0].text of a handler-style result cstr, as a Str (parse through a helper, never inline).
@@ -122,6 +129,132 @@ fn t_validate_path() {
     return 0;
 }
 
+# What a path is once `.` and `..` are gone, and what becomes of one that only begins like the working directory:
+# `/a/szal-other` is not in `/a/szal`.
+fn _resolved(path) {
+    var t, v = szal_validate_path(str_from(path));
+    if (is_ok(t) == 0) { return "refused"; }
+    var cwd = strlen(_mcp_getcwd());
+    return str_cstr(str_substr(v, cwd, str_len(v)));
+}
+fn t_validate_forms() {
+    assert_streq(_resolved("a"), "/a", "a name");
+    assert_streq(_resolved("./a//b/./c/"), "/a/b/c", "empty and `.` parts");
+    assert_streq(_resolved("a/../b"), "/b", "`..` takes the part before it");
+    assert_streq(_resolved("a/b/../../c"), "/c", "twice");
+    assert_streq(_resolved("..a/...b/.c"), "/..a/...b/.c", "names that begin with dots");
+    assert_streq(_resolved("a/x./.x/b"), "/a/x./.x/b", "names of two bytes with one");
+    assert_streq(_resolved(""), "", "no path is the directory itself");
+    assert_streq(_resolved("a/.."), "", "and so is this");
+    assert_streq(_resolved("../../../../../../../../../../../.."), "refused", "above the root is the root");
+    var cwd = _mcp_getcwd();
+    var i = strlen(cwd);
+    while (load8(cwd + i - 1) != 47) { i = i - 1; }
+    # ../<the directory's own name>, and the same with a letter more.
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "../");
+    str_builder_add_cstr(sb, cwd + i);
+    assert_streq(_resolved(str_cstr(str_builder_build(sb))), "", "out and in again");
+    str_builder_add_cstr(sb, "x");
+    assert_streq(_resolved(str_cstr(str_builder_build(sb))), "refused", "the directory beside it whose name goes on");
+    str_builder_add_cstr(sb, "/a");
+    assert_streq(_resolved(str_cstr(str_builder_build(sb))), "refused", "and what is in that");
+    # A directory whose name is as long, and what is in it: the last letter of the working directory's is another.
+    sb = str_builder_new();
+    str_builder_add_cstr(sb, cwd);
+    var other = str_cstr(str_builder_build(sb));
+    var end = strlen(other) - 1;
+    if (load8(other + end) == 97) { store8(other + end, 98); } else { store8(other + end, 97); }
+    assert_streq(_resolved(other), "refused", "another directory with a name as long");
+    sb = str_builder_new();
+    str_builder_add_cstr(sb, other);
+    str_builder_add_cstr(sb, "/a");
+    assert_streq(_resolved(str_cstr(str_builder_build(sb))), "refused", "and what is in that one");
+    assert_streq(str_cstr(_mcp_normalize(default_alloc(), str_from("/../a/.."))), "/", "nothing left is the root");
+    assert_streq(str_cstr(_mcp_normalize(default_alloc(), str_from("/.."))), "/", "and so is nothing at all");
+    # `..` in the root is the root, so the way from there leads back in.
+    sb = str_builder_new();
+    str_builder_add_cstr(sb, "/../..");
+    str_builder_add_cstr(sb, cwd);
+    str_builder_add_cstr(sb, "/a");
+    assert_streq(_resolved(str_cstr(str_builder_build(sb))), "/a", "from above the root back in");
+    sb = str_builder_new();
+    str_builder_add_cstr(sb, "../../../../../../../../../../../../../../../../../../../..");
+    str_builder_add_cstr(sb, cwd);
+    str_builder_add_cstr(sb, "/a");
+    assert_streq(_resolved(str_cstr(str_builder_build(sb))), "/a", "also from the working directory");
+    return 0;
+}
+
+# With no memory from the k-th request on, a path is refused, until there is enough for all of them.
+fn t_validate_refused() {
+    var k = 0;
+    var first = 0 - 1;
+    while (k < 12) {
+        var ta = test_allocator();
+        test_allocator_fail_after(ta, k);
+        var t, v = _mcp_validate_a(ta, str_from("a/../b"));
+        if (is_ok(t) == 1) {
+            if (first < 0) { first = k; }
+            assert(str_ends_with(v, str_from("/b")) == 1, "the whole path");
+        } elif (first >= 0) { assert(0, "enough for less is enough"); }
+        k = k + 1;
+    }
+    assert(first > 3, "each request of the way there was refused once");
+    return 0;
+}
+
+# In a directory that is gone there is no working directory, and no path is in it.
+fn t_no_cwd() {
+    var home = str_cstr(str_from(_mcp_getcwd()));
+    assert_eq(xmkdir("szal_gone", 493), 0, "a directory");
+    assert_eq(sys_chdir("szal_gone"), 0, "to work in");
+    var up = str_builder_new();
+    str_builder_add_cstr(up, home);
+    str_builder_add_cstr(up, "/szal_gone");
+    assert_eq(sys_rmdir(str_cstr(str_builder_build(up))), 0, "is removed");
+    assert_eq(_mcp_getcwd(), 0, "there is none");
+    var t, v = szal_validate_path(str_from("a"));
+    assert_eq(is_err_result(t), 1, "and a path is refused");
+    assert_streq(str_cstr(err_code_of(t, v)), "failed to get cwd", "for that");
+    assert_eq(sys_chdir(home), 0, "back");
+    return 0;
+}
+
+# A file is read up to the cap, into a buffer no larger than the file.
+fn t_read_file() {
+    var al = _call_open();
+    var got[16];
+    var text = "0123456789";
+    file_write_all("szal_read.txt", text, 10);
+    assert_eq(_mcp_read_file(al, str_from("szal_read.txt"), 1048576, &got), 0, "read");
+    assert_eq(load64(&got + 8), 10, "all of it");
+    assert_eq(memeq(load64(&got), text, 10), 1, "as it is");
+    assert_eq(load64(al + SZAL_CALL_TAKEN), 0, "in no more memory than it needs");
+    _mcp_read_file(al, str_from("szal_read.txt"), 4, &got);
+    assert_eq(load64(&got + 8), 4, "4 bytes of it");
+    # The size of a file in /proc is 0, whatever is in it.
+    var home = str_cstr(str_from(_mcp_getcwd()));
+    assert_eq(sys_chdir("/proc/self"), 0, "where every file is 0 bytes long");
+    var size = 1;
+    file_close(_mcp_open("status", O_RDONLY, &size));
+    assert_eq(size, 0, "as the kernel says");
+    # Nothing can be read at the beginning of this one.
+    var mem = _mcp_open("mem", O_RDONLY, &size);
+    var some[16];
+    assert(_mcp_read_full(mem, &some, 8) < 0, "an error is an error");
+    file_close(mem);
+    _mcp_read_file(al, str_from("status"), 1000, &got);
+    assert_eq(load64(&got + 8), 1000, "they are read all the same");
+    assert_eq(sys_chdir(home), 0, "back");
+    assert(_mcp_open("src", O_RDONLY, &size) < 0, "a directory is no file");
+    sys_unlink("szal_read.txt");
+    assert(_mcp_read_file(al, str_from("szal_read.txt"), 4, &got) != 0, "one that is gone is an error");
+    assert_eq(load64(&got), 0, "and no text");
+    _call_close(al);
+    return 0;
+}
+
 # A string with a NUL byte is found wherever it stands in the arguments, and nothing else is.
 fn t_args_nul() {
     assert_eq(_mcp_args_nul(szal_args_parse("{\"a\": \"x\\u0000\"}")), 1, "a value");
@@ -173,6 +306,10 @@ fn main() {
 
     test_group("szal_validate_path security");
     t_validate_path();
+    t_validate_forms();
+    t_validate_refused();
+    t_no_cwd();
+    t_read_file();
     t_args_nul();
 
     test_group("text that is not UTF-8");

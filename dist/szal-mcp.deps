@@ -3,9 +3,9 @@
 io
 bayan
 net
+freelist
 str
 hashmap
-freelist
 sigil
 random
 chrono

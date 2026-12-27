@@ -217,6 +217,13 @@ fn main() {
     }
     assert(is_ok(flow_validate(fan)), "fanout dag validates");
 
+    test_group("flow_new — both halves of the id are random");
+    var one = flow_new(str_from("one"), FLOW_DAG);
+    var two = flow_new(str_from("two"), FLOW_DAG);
+    assert_eq((flow_id_lo(one) >> 62) & 3, 2, "the variant of a UUID");
+    assert(flow_id_hi(one) != flow_id_hi(two), "the first half");
+    assert(flow_id_lo(one) != flow_id_lo(two), "and the second");
+
     test_group("flow_from_json — u64 timeout, and a name that is not UTF-8");
     var wide = flow_from_json(str_from("{\"name\":\"w\",\"mode\":\"Sequential\",\"steps\":[],\"timeout_ms\":18446744073709551615}"));
     assert(wide != 0, "parses");
@@ -240,6 +247,33 @@ fn main() {
     var neg = flow_from_json(str_from("{\"name\":\"n\",\"mode\":\"Dag\",\"steps\":[],\"timeout_ms\":-1,\"version\":-1}"));
     assert_eq(flow_timeout_present(neg), 0, "timeout_ms -1 -> none");
     assert_eq(flow_version(neg), 1, "version -1 -> the default, 1");
+
+    test_group("flow_from_json — every field, and every field of the wrong type");
+    var all = flow_from_json(str_from("{\"id\":\"00000000-0000-0001-0000-000000000002\",\"name\":\"a\"," +
+        "\"description\":\"d\",\"mode\":\"Parallel\",\"steps\":[{},{}],\"rollback_on_failure\":true," +
+        "\"timeout_ms\":5,\"version\":7}"));
+    assert_eq(flow_id_hi(all), 1, "id, the first half");
+    assert_eq(flow_id_lo(all), 2, "and the second");
+    assert(str_eq_cstr(flow_description(all), "d"), "description");
+    assert_eq(flow_mode(all), FLOW_PARALLEL, "mode");
+    assert_eq(flow_steps_len(all), 2, "steps");
+    assert_eq(flow_rollback_on_failure(all), 1, "rollback_on_failure");
+    assert_eq(flow_timeout_ms(all), 5, "timeout_ms");
+    assert_eq(flow_version(all), 7, "version");
+    var odd = flow_from_json(str_from("{\"id\":3,\"name\":[],\"description\":4,\"mode\":5,\"steps\":\"x\"," +
+        "\"rollback_on_failure\":1,\"timeout_ms\":\"5\",\"version\":{}}"));
+    assert(odd != 0, "it is a flow");
+    assert(flow_id_hi(odd) != 0, "with an id of its own");
+    assert(str_eq_cstr(flow_name(odd), ""), "no name");
+    assert(str_eq_cstr(flow_description(odd), ""), "no description");
+    assert_eq(flow_mode(odd), FLOW_SEQUENTIAL, "the default mode");
+    assert_eq(flow_steps_len(odd), 0, "no steps");
+    assert_eq(flow_rollback_on_failure(odd), 0, "no rollback");
+    assert_eq(flow_timeout_present(odd), 0, "no timeout");
+    assert_eq(flow_version(odd), 1, "the default version");
+    var noid = flow_from_json(str_from("{\"id\":\"no id\"}"));
+    assert_eq((flow_id_hi(noid) >> 12) & 15, 4, "an id that is none gives way to a new one");
+    assert_eq(flow_from_json(str_from("{")), 0, "no JSON, no flow");
 
     var rc = assert_summary();
     return rc;

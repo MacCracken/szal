@@ -43,6 +43,7 @@ include "src/vendor/majra.cyr"
 include "src/vendor/bote-core.cyr"
 
 # --- szal foundation modules (port-plan §4 topological order) ---
+include "src/bounds.cyr"
 include "src/json.cyr"
 include "src/error.cyr"
 include "src/state.cyr"

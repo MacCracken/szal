@@ -5,22 +5,22 @@
 
 ## Version
 
-**2.4.0** (2026-12-24) — Rust→Cyrius port. Rust 1.2.0 (13172 lines) frozen at `rust-old/` (git tag
+**2.4.1** (2026-12-27) — Rust→Cyrius port. Rust 1.2.0 (13172 lines) frozen at `rust-old/` (git tag
 `1.2.0`) as the parity oracle. `VERSION` is the single source of truth; `cyrius.cyml` reads
 `${file:VERSION}`, and `scripts/version-bump.sh` also writes the one derived copy, `var SZAL_VERSION`
 in `src/mcp_tools_engine.cyr` (what `szal_server_info` reports; CI cross-checks the two).
 
 ## Toolchain
 
-- **Cyrius pin**: `6.7.24` (`cyrius.cyml [package].cyrius`), the last release of cyrius 6.7. cyrius
-  6.8 was out by the time of szal 2.4.0; szal has not moved to it. Suite at this pin:
-  **2,200 assertions across 49 test files**, 5 fuzz harnesses (355,310 properties), 15 benchmarks,
-  main — 0 failures. 2.3.3 had 1,566 in 47 files on 6.7.18. Four of those are not there as they were:
-  two expected an integer past i64 to be refused, and two only asked for the condition of a migration's
-  abort, where a forked child runs the abort now. History: 6.1.33 (M0) → 6.1.34 → 6.1.35 → 6.1.36 →
+- **Cyrius pin**: `6.7.24` (`cyrius.cyml [package].cyrius`), the last release of cyrius 6.7. cyrius 6.8
+  was out by the time of szal 2.4.0; szal has not moved to it. Suite at this pin: **3,685 assertions
+  across 53 test files**, 5 fuzz harnesses (358,610 properties), 15 benchmarks, main — 0 failures. 2.4.0
+  had 2,200 in 49 files. Three of those are not there as they were, because they asked for what 2.4.1
+  repairs: `szal_git_status` and `szal_git_branch` without an error where git fails, and `szal_http`
+  without a limit for a very large `timeout_secs`. History: 6.1.33 (M0) → 6.1.34 → 6.1.35 → 6.1.36 →
   6.1.37 → 6.2.2 → 6.5.2 → 6.5.35 → 6.6.2 → 6.6.6 → 6.6.20 → 6.7.9 → 6.7.18 → 6.7.24.
 - **6.7.19–6.7.24, checked at 2.4.0.** What reached szal: the stdlib's `fs.cyr` has an `_fs_entry` of
-  its own (szal's is `_szal_fs_entry` now); two files that define one public fn are an error under
+  its own (szal gave up the name at 2.4.0); two files that define one public fn are an error under
   `--strict` (6.7.24); bayan reads integers up to `u64::MAX`, refuses `1e400`, and refuses a string that
   is not UTF-8 or has a raw control character in it (6.7.19); `alloc_push` lets a caller put szal's allocations in an arena of its own
   (6.7.19), so what szal keeps for good comes from the freelist (`mcp_pool`, `mcp_tenant`) or is static
@@ -82,7 +82,7 @@ in `src/mcp_tools_engine.cyr` (what `szal_server_info` reports; CI cross-checks 
 > szal's colliding and consumer-facing symbols (ADR 0002) — `result_ok` is now `szal_result_ok`,
 > `validate_path` `szal_validate_path`, `all_tools` `szal_all_tools`, `mcp_tool_new`
 > `szal_tool_new`, `uuid_generate` `szal_uuid_generate`, and so on; the full table is in
-> CHANGELOG.md [2.2.0].
+> CHANGELOG.md [2.2.0]. Of the helpers it names, 2.4.1 removed `_parse_args`, `_str_replace` and `_split_by_str`.
 
 **M1 — Project wiring + foundation. ✅ COMPLETE (2026-06-11).** Wiring done; all 9 foundation
 modules ported, tested, wired into `main`; adversarial parity audit run + both findings fixed.
@@ -259,7 +259,7 @@ ported, tested (per-group + full-stack), security-audited (validate_path / no-sh
   use lib/process.cyr's exec_capture (no PATH lookup / exit code / stderr) — implemented the fork/exec
   directly. `tests/szal_mcp_tools_process.tcyr` (20) ports all process_tools.rs tests **incl. the
   traversal/absolute-path rejections** + echo/false/nonexistent/which. Divergences (parity-notes §22:
-  timeout not enforced, 64 KiB output cap, minimal child env). lint/fmt/doc clean.
+  64 KiB output cap, minimal child env; the timeout was not enforced until 2.4.1). lint/fmt/doc clean.
 - ✅ **MCP tools group 14/15 `src/mcp_tools_git.cyr`** (2026-06-13) — `szal_git_status` (porcelain
   modified/staged/untracked counts), `szal_git_log` (commit records, `%H|%h|…` parse), `szal_git_diff`
   (staged/stat/refs; **validate_git_ref rejects leading `-`** → PermissionDenied), `szal_git_branch`,
@@ -282,9 +282,10 @@ ported, tested (per-group + full-stack), security-audited (validate_path / no-sh
   `all_tools()`/`szal_register_tools()`. `main()` registers all 54 at startup (`./build/szal` →
   `szal ready`). Per-group tests + the full-stack aggregator test all green.
   `mcp_tool_new(mcp_tool_def(...), &handler)` + a `<group>_tools()` accumulator; the LAST file defines
-  `all_tools()`/`szal_register_tools()`. **Security checks must not regress**: validate_path on all
+  `all_tools()`/`szal_register_tools()`. **Security checks must not regress**: the limits of
+  `src/bounds.cyr` (2.4.1: every tool; [`limits.md`](../guides/limits.md)); validate_path on all
   file ops, 1 MiB read cap / 10k dir entries / depth 20; process: no shell, reject `..`/`/`, 30s
-  timeout; git: `validate_git_ref` rejects leading `-`, log cap 100; net: the host check of `szal_http`
+  timeout (enforced since 2.4.1); git: `validate_git_ref` rejects leading `-`, log cap 100; net: the host check of `szal_http`
   (`_net_refusal`: metadata, loopback, link-local and private addresses, however written) + the `pool()`
   rate-limit checks. Follow the handler pattern above.
 
@@ -482,22 +483,30 @@ ported, tested (per-group + full-stack), security-audited (validate_path / no-sh
 
 ### MCP tool-handler porting pattern (reusable across all `mcp_tools_*.cyr`)
 
-- **Handler ABI:** `fn _name(args, claims)` where `args` is a **cstr**; return `str_data(result)`
-  (the `szal_result_*` builders NUL-terminate via `str_builder_build`, so the cstr is valid).
-- **Parse arguments, then guard (2.3.1, ADR 0003):** `var o = szal_args_parse(args);` (or the group's
-  `_<group>_parse_args`, the same parse) followed at once by
-  `if (o == 0) { return szal_args_error(args); }` — never read fields off a refused parse, which
-  answers 0 for every field and runs the tool on its defaults. `tests/szal_mcp_tools_net.tcyr`
-  `t_args_refused_everywhere` fails a new tool that skips the guard; a tool that takes no arguments
-  goes in its `_takes_no_args` list instead.
-- **`bayan_json_v_parse` takes a `Str`, not a cstr** — wrap first:
-  `fn _parse_args(a) { var s = str_from(a); return bayan_json_v_parse(s); }`. Passing the raw cstr
-  segfaults.
+- **Handler ABI:** `fn _x_handler(args, claims)`, where `args` is a **cstr** and the answer one too. From
+  2.4.1 it is one line, `return _ans_call(args, &_x_run);` (`src/mcp.cyr`), and the tool is
+  `fn _x_run(al, o)`: `o` is the parsed arguments, `al` the call's own memory. `_ans_call` refuses
+  arguments that do not parse (ADR 0003), calls `run`, turns a refused allocation or an answer that is
+  too long into the error it is, and gives the memory back. A tool without arguments uses
+  `_ans_plain(&_x_run)`, and goes in the `_takes_no_args` list of `t_args_refused_everywhere`
+  (`tests/szal_mcp_tools_net.tcyr`), which fails a tool that reads fields off a refused parse.
+- **Allocate through `al` only**: the stdlib's `_a` forms and `_sj_*` (`src/json.cyr`). The forms without
+  an allocator keep what they take on the host's heap for good, and str_builder's and vec's end the
+  thread when they are refused. Answer with `_ans_ok` / `_ans_json` / `_ans_err*`, or return 0 after a
+  refusal. After one, small requests are still served from a reserve, so not every call needs a check;
+  a block that can be large does, and so does what goes to a library that does not check.
+- **Nothing recurses with the length of its input, or loops over it twice.** Know the length of an answer
+  before writing it (`_sj_len`, `_szal_text_len`). A new limit gets a name in `SzalLimits`
+  (`src/bounds.cyr`), a row in `docs/guides/limits.md`, and a test on both sides of it in
+  `tests/szal_tool_limits.tcyr`; a new tool gets a sweep in `tests/szal_tool_refused.tcyr`.
+- **`bayan_json_v_parse` takes a `Str`, not a cstr** — wrap first (`str_from`). Passing the raw cstr
+  segfaults. A tool parses a document it is given with `_szal_json_parse_a(al, text)`.
 - **`base64_decode` returns a `{ptr, len}` pair**, not a cstr → `str_new(load64(p), load64(p+8))`, or 0
   for malformed input (the reason is `bayan_base64_last_error()`): test it before reading through it.
-- **Build JSON with `_szal_json_build`, not `bayan_json_v_build`** (`src/json.cyr`, 2.4.0): a value may
-  hold bytes that are not UTF-8, and no JSON reader has to take those. Read an integer field with
-  `_szal_json_is_int` / `_szal_json_int`: bayan's own `is_int` is 0 for a number past i64.
+- **Outside the tools, build JSON with `_szal_json_build`, not `bayan_json_v_build`** (`src/json.cyr`,
+  2.4.0): a value may hold bytes that are not UTF-8, and no JSON reader has to take those. Read an
+  integer field with `_szal_json_is_int` / `_szal_json_int`: bayan's own `is_int` is 0 for a number
+  past i64.
 - **A cstr made from an argument ends at its first NUL byte.** Refuse the argument (`_mcp_args_nul`)
   before it reaches execve or a syscall, or what was checked is not what is used.
 - **The result envelope's `content` is always a JSON array** — in tests, inspect `content[0].text`.
@@ -531,7 +540,7 @@ szal has zero git deps (all three libraries vendored at `src/vendor/`), so `cyri
 `cyrius.lock` — commit it when the pin changes.
 **CI (`.github/workflows/ci.yml`)**: harness manifest → install the pin → verify toolchain == pin →
 `cyrius lib sync` → build → collision scan → consumer bundle (regenerate + no drift + generic
-consumer scan) → the bundle and `tests/agnos/*.cyr` compiled with `--agnos` → lint, `fmt --check` and `doc --check` over `src/*.cyr` → the 49 suites
+consumer scan) → the bundle and `tests/agnos/*.cyr` compiled with `--agnos` → lint, `fmt --check` and `doc --check` over `src/*.cyr` → the 53 suites
 (`timeout 300` each) → fuzz → benchmarks `--dry-run`; a docs job checks `VERSION` =
 `cyrius.cyml` = `SZAL_VERSION`.
 
@@ -558,20 +567,20 @@ latest release; ai-hwaccel is one behind, because 2.6.0 cannot be linked beside 
   `fn` x enum-constant and enum-type clashes and on equal-value duplicates (6.6.20+ does warn on a
   struct redefined with another layout, and on enum conflicts past var index 1024, and 6.7.24 refuses
   a fn that two files define; re-measured on 6.7.9, 6.7.18 and 6.7.24).
-- **Known, harmless warnings in the main build (20):** all of the "assigning non-pointer to typed
+- **Known, harmless warnings in the main build (11; 20 at 2.4.0):** all of the "assigning non-pointer to typed
   pointer" family. The `large static data` one is gone at 6.7.24.
 
 ## Consumers
 
-- **hoosh** — vendors `dist/szal-mcp.cyr` since 2.12.1 (`src/vendor/szal-mcp.cyr`, at szal 2.3.3) and
-  registers the 54 MCP tools into its own dispatcher. Checked at 2.4.0 against **hoosh 3.0.2** (cyrius
+- **hoosh** — vendors `dist/szal-mcp.cyr` since 2.12.1 (`src/vendor/szal-mcp.cyr`, at szal 2.4.0) and
+  registers the 54 MCP tools into its own dispatcher. Checked at 2.4.1 against **hoosh 3.0.3** (cyrius
   6.7.24): `scripts/consumer-check.sh ../hoosh` puts this bundle in that file's place and passes — nothing
-  collides, it adds no duplicate warning, `tools/list` = 55, and hoosh has to add no stdlib leaf. Taking
-  2.4.0 matters to it: with 2.3.3 one `szal_base64` call with malformed input ends the gateway, and what
-  `szal_exec` starts holds its sockets (CHANGELOG 2.4.0). Its sync script renames `_fs_entry` in the
-  bundle; that name is gone from it now.
+  collides, it adds no duplicate warning, `tools/list` = 55, and hoosh has to add no stdlib leaf. A copy of
+  hoosh with this bundle passes its unit suites and the `tools` and `programs` groups of its wire smoke as
+  they are. Taking 2.4.1 matters to it: with 2.4.0 a formula of 3,000 parentheses ends the gateway, a call
+  can take all of its memory, and a program it starts runs for as long as it likes (CHANGELOG 2.4.1).
   **On agnos** CI compiles the bundle, and `scripts/agnos-smoke.sh [../agnos]` boots it on a real agnos
-  kernel under QEMU (passes on agnos 1.58.2). The path tools and `cwd` work there from 2.4.0, unless the
+  kernel under QEMU (passes on agnos 1.58.2 to 1.58.4). The path tools and `cwd` work there from 2.4.0, unless the
   host runs in `/` (parity-notes §26).
   The bundle needs cyrius ≥ 6.7.22 (`sys_getcwd`); bote-core 3.9.0 needs ≥ 6.7.21, and `sakshi`.
   Through bote 3.4.8+ the dispatcher checks each `tools/call`'s arguments against the tool's schema
@@ -583,15 +592,15 @@ latest release; ai-hwaccel is one behind, because 2.6.0 cannot be linked beside 
 
 ## Next — ▶ START HERE (handoff)
 
-**Where it stands (2.4.0):** M1 ✅, M2 ✅, M3 ✅ — 43 ported modules and `src/json.cyr`, the six
-execution modes, the 54-tool MCP surface, and the MCP bundle on agnos as well as Linux; 49 test files /
-2,200 assertions, 5 fuzz harnesses, 15 benchmarks, all green on cyrius 6.7.24; the agnos smoke green
-on agnos 1.58.2; `rust-old/` untouched. Two open issues.
+**Where it stands (2.4.1):** M1 ✅, M2 ✅, M3 ✅ — 43 ported modules, `src/json.cyr` and `src/bounds.cyr`, the six
+execution modes, the 54-tool MCP surface, and the MCP bundle on agnos as well as Linux; 53 test files /
+3,685 assertions, 5 fuzz harnesses, 15 benchmarks, all green on cyrius 6.7.24; the agnos smoke green
+on agnos 1.58.4; `rust-old/` untouched. Two open issues.
 [`issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md`](issues/2026-12-25-szal-http-asks-a-private-address-behind-a-name.md)
 waits on a decision: whether `szal_http` looks a name up, and refuses a host's own services by name with it.
 The other is information only:
 [`issues/2026-10-05-cyrius-6616-channels-block-on-macos-and-windows.md`](issues/2026-10-05-cyrius-6616-channels-block-on-macos-and-windows.md)
-— it closes once the stream / parallel suites run on arm64 macOS and Windows; at 2.4.0 those suites
+— it closes once the stream / parallel suites run on arm64 macOS and Windows; at 2.4.1 those suites
 still do not compile for `--win`, because the vendored majra 2.13.1 calls futex there. (hoosh's report
 of what an exec child inherits was fixed at 2.4.0 and is archived.) Release history is CHANGELOG.md;
 this section is only what to do next.
@@ -609,9 +618,8 @@ this section is only what to do next.
    (majra-vendoring.md §16): re-provision `lib/` from empty, read cyrius's ecosystem-migration notes
    from 6.8.0 on, re-check what bote-core needs from a consumer, take ai-hwaccel's latest once its
    `_hex_digit` is renamed, and re-measure parity-notes §25 if bayan's JSON parser changes again.
-5. **Choices the stdlib no longer makes for szal** (each a change of behaviour, so each for a release of
-   its own): `szal_exec`'s `timeout_ms` (parity-notes §22), and sub-second timestamps (§4;
-   `rfc3339_fmt` since cyrius 6.7.22).
+5. **A choice the stdlib no longer makes for szal** (a change of behaviour, so for a release of its own):
+   sub-second timestamps (parity-notes §4; `rfc3339_fmt` since cyrius 6.7.22).
 6. **Open perf finding:** `engine_sequential_10` costs ~11.5 ms vs ~116 µs without a timeout — the
    `sleep_ms(1)` poll in `_run_attempt` (`engine_step_exec.cyr`) dominates per-step cost.
 

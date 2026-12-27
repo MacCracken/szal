@@ -66,15 +66,10 @@ fn _uuid_unhex(c) {
 # patch (so the result is still a structurally valid v4 nil-ish UUID rather than garbage).
 # szal-prefixed since 2.2.0: majra owns uuid_generate (a different implementation).
 fn szal_uuid_generate() {
-    var buf = alloc(UUID_BYTES);
-    if (buf == 0) {
-        return (0, 0);
-    }
-    var i = 0;
-    while (i < UUID_BYTES) {
-        store8(buf + i, 0);
-        i = i + 1;
-    }
+    var bytes[16];
+    var buf = &bytes;
+    store64(buf, 0);
+    store64(buf + 8, 0);
     sys_getrandom(buf, UUID_BYTES, UUID_GRND_BLOCK);
     # version 4: high nibble of byte 6 -> 0x4
     var b6 = load8(buf + 6);
@@ -85,7 +80,7 @@ fn szal_uuid_generate() {
     # pack big-endian
     var hi = 0;
     var lo = 0;
-    i = 0;
+    var i = 0;
     while (i < 8) {
         hi = (hi << 8) | load8(buf + i);
         lo = (lo << 8) | load8(buf + 8 + i);
@@ -107,8 +102,11 @@ fn _uuid_byte_at(hi, lo, idx) {
 # Format (hi, lo) as a NUL-terminated lowercase hyphenated RFC-4122 cstr
 # "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx". Per-call buffer via alloc(37); returns the cstr,
 # or 0 on OOM. Round-trips with uuid_parse. (Rust: Uuid::to_string().)
-fn uuid_to_cstr(hi, lo) {
-    var out = alloc(UUID_STR_CAP);
+fn uuid_to_cstr(hi, lo) { return _uuid_to_cstr_a(default_alloc(), hi, lo); }
+
+# uuid_to_cstr through the Allocator `al`.
+fn _uuid_to_cstr_a(al, hi, lo) {
+    var out = alloc_via(al, UUID_STR_CAP);
     if (out == 0) {
         return 0;
     }
@@ -133,11 +131,16 @@ fn uuid_to_cstr(hi, lo) {
 # Format (hi, lo) as a Str (heap fat pointer) via uuid_to_cstr + str_from. Convenience for
 # callers working in Str internally; returns the empty Str on OOM.
 fn uuid_to_str(hi, lo) {
-    var c = uuid_to_cstr(hi, lo);
-    if (c == 0) {
-        return str_from("");
-    }
-    return str_from(c);
+    var s = _uuid_to_str_a(default_alloc(), hi, lo);
+    if (s == 0) { return str_from(""); }
+    return s;
+}
+
+# uuid_to_str through the Allocator `al`; 0 when that is refused.
+fn _uuid_to_str_a(al, hi, lo) {
+    var c = _uuid_to_cstr_a(al, hi, lo);
+    if (c == 0) { return 0; }
+    return str_from_a(al, c);
 }
 
 # Parse a hyphenated RFC-4122 cstr into (hi, lo). Accepts exactly the
@@ -184,6 +187,16 @@ fn uuid_parse(s) {
         }
         i = i + 1;
     }
+    return (hi, lo);
+}
+
+# uuid_parse of the Str `s`, whose text need not end in a NUL. The same sentinel for what is no UUID.
+fn _uuid_parse_str(s) {
+    if (str_len(s) != UUID_STR_LEN) { return ((0 - 1), (0 - 1)); }
+    var c[40];
+    memcpy(&c, str_data(s), UUID_STR_LEN);
+    store8(&c + UUID_STR_LEN, 0);
+    var hi, lo = uuid_parse(&c);
     return (hi, lo);
 }
 

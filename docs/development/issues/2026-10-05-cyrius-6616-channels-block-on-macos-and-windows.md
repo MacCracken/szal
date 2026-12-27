@@ -26,6 +26,8 @@
 > still do not compile for `--win`: `undefined variable 'SYS_FUTEX'`, now at `src/vendor/majra.cyr:2525` and `:2568`,
 > and majra's CHANGELOG says that Windows is no target of its. cyrius 6.7.24 changes nothing here. It waits on a
 > majra that builds for Windows, and on a macOS host for the arm64 half. Closing condition unchanged.
+> **At szal 2.4.1 (2026-12-27, the same pin and majra):** unchanged; the three suites pass on Linux x86_64, and
+> `--win` stops at the same two lines.
 
 ~~⛔ Nothing to do until cyrius 6.6.16 is tagged and out and szal's pin moves to it.~~ (done at 2.2.1)
 

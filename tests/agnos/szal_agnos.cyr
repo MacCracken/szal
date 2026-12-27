@@ -152,7 +152,7 @@ fn agx_paths(d) {
     vec_push(there, "szhelper");
     vec_push(there, "pwd");
     vec_push(there, "0");
-    var ran = _proc_run(there, "/bin");
+    var ran = _proc_run(default_alloc(), there, "/bin", 10000);
     agx_check(agx_is_err(r) == 1 && load64(ran + 24) == 2, "exec-home-gone", agx_text(r));
     sys_chdir("/etc");
     return 0;
@@ -201,6 +201,27 @@ fn agx_main() {
     agx_check(agx_is_err(r7) == 1 && agx_has(agx_text(r7), "could not be started") == 1, "exec-17-args-refused", agx_text(r7));
     var r7b = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"5\"]}");
     agx_check(agx_int(agx_obj(r7b), "exit_code") == 5, "exec-after-refusal", agx_text(r7b));
+
+    # Its time limit: the program is ended, what it wrote is kept, and the next one runs (szal 2.4.1).
+    var t0 = clock_now_ms();
+    var r8 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"hang\",\"0\"],\"timeout_ms\":300}");
+    var took = clock_now_ms() - t0;
+    agx_check(agx_is_err(r8) == 1 && agx_has(agx_text(r8), "command timed out after 300ms") == 1, "exec-timeout", agx_text(r8));
+    agx_check(took >= 290 && took < 5000, "exec-timeout-in-time", str_from_int(took));
+    agx_check(str_eq_cstr(agx_str(agx_obj(r8), "stdout"), "SZH-HANG") == 1, "exec-timeout-output", agx_text(r8));
+    var r9 = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"hang\",\"1\"],\"timeout_ms\":300}");
+    agx_check(agx_is_err(r9) == 1 && agx_has(agx_text(r9), "command timed out after 300ms") == 1, "exec-timeout-closed", agx_text(r9));
+    var ra = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"args\":[\"child\",\"6\"],\"timeout_ms\":60000}");
+    agx_check(agx_int(agx_obj(ra), "exit_code") == 6, "exec-after-timeout", agx_text(ra));
+    var rb = agx_call(d, "szal_exec", "{\"command\":\"szhelper\",\"timeout_ms\":600001}");
+    agx_check(str_eq_cstr(agx_text(rb), "timeout_ms must be at most 600000") == 1, "exec-timeout-max", agx_text(rb));
+    var deep = str_builder_new();
+    str_builder_add_cstr(deep, "{\"expression\":\"");
+    var dn = 0;
+    while (dn < 5000) { str_builder_add_cstr(deep, "("); dn = dn + 1; }
+    str_builder_add_cstr(deep, "\"}");
+    var rc = agx_call(d, "szal_math_eval", str_cstr(str_builder_build(deep)));
+    agx_check(str_eq_cstr(agx_text(rc), "expression is nested deeper than 256 levels") == 1, "math-nesting", agx_text(rc));
 
     var w1 = agx_call(d, "szal_which", "{\"command\":\"szhelper\"}");
     var wo1 = agx_obj(w1);

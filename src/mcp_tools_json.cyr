@@ -9,14 +9,10 @@
 #
 # Usage: include AFTER src/mcp.cyr (+ lib/bayan, lib/str, lib/vec).
 
-fn _json_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
-# serde Value::== — structural deep equality. Objects are order-independent; INT and FLOAT are
-# distinct (serde treats 1 and 1.0 as unequal). Mirrors `a == b` (json_tools.rs 147).
-fn _json_eq(a, b) {
+# serde Value::== — structural deep equality: 1 or 0. Objects are order-independent; INT and FLOAT are
+# distinct (serde treats 1 and 1.0 as unequal). Mirrors `a == b` (json_tools.rs 147). It nests as deep as the
+# documents do, which bayan's parser holds to 128.
+fn _json_eq(al, a, b) {
     var ta = load64(a);
     var tb = load64(b);
     if (ta != tb) { return 0; }
@@ -46,31 +42,54 @@ fn _json_eq(a, b) {
         if (na != bayan_json_v_arr_len(b)) { return 0; }
         var i = 0;
         while (i < na) {
-            if (_json_eq(bayan_json_v_arr_get(a, i), bayan_json_v_arr_get(b, i)) == 0) { return 0; }
+            if (_json_eq(al, bayan_json_v_arr_get(a, i), bayan_json_v_arr_get(b, i)) == 0) { return 0; }
             i = i + 1;
         }
         return 1;
     }
-    if (ta == JTAG_OBJ) {
-        var pa = load64(a + 8);
-        var pb = load64(b + 8);
-        var n = vec_len(pa);
-        if (n != vec_len(pb)) { return 0; }
-        var i = 0;
-        while (i < n) {
-            var pair = vec_get(pa, i);
-            var key = load64(pair);
-            var va = load64(pair + 8);
-            var kc = str_cstr(key);
-            var vb = bayan_json_v_obj_get_by_cstr(b, kc);
-            if (vb == 0) { return 0; }
-            if (_json_eq(va, vb) == 0) { return 0; }
-            i = i + 1;
-        }
-        return 1;
-    }
+    if (ta == JTAG_OBJ) { return _json_obj_eq(al, a, b); }
     return 0;
 }
+
+# _json_eq of two objects. A few members are looked up one by one; more are put in the order of their keys
+# on both sides and compared in pairs, so the time does not grow with the square of their number. No key
+# stands twice in an object: bayan refuses such a document.
+fn _json_obj_eq(al, a, b) {
+    var pa = load64(a + 8);
+    var pb = load64(b + 8);
+    var n = vec_len(pa);
+    if (n != vec_len(pb)) { return 0; }
+    var i = 0;
+    if (n <= 16) {
+        while (i < n) {
+            var vb = _sj_get_str(b, load64(vec_get(pa, i)));
+            if (vb == 0) { return 0; }
+            if (_json_eq(al, load64(vec_get(pa, i) + 8), vb) == 0) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+    var mem = alloc_via(al, n * 24);
+    if (mem == 0) { return 0; }
+    var qa = mem;
+    var qb = mem + n * 8;
+    memcpy(qa, load64(pa), n * 8);
+    memcpy(qb, load64(pb), n * 8);
+    _szal_sort(qa, mem + n * 16, n, &_json_pair_order, 0);
+    _szal_sort(qb, mem + n * 16, n, &_json_pair_order, 0);
+    while (i < n) {
+        if (_json_pair_order(0, load64(qa + i * 8), load64(qb + i * 8)) != 0) { return 0; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (_json_eq(al, load64(load64(qa + i * 8) + 8), load64(load64(qb + i * 8) + 8)) == 0) { return 0; }
+        i = i + 1;
+    }
+    free_via(al, mem);
+    return 1;
+}
+fn _json_pair_order(ctx, x, y) { return _str_order(load64(x), load64(y)); }
 
 # serde Value type name (json_tools.rs 157-166). INT/FLOAT both -> "number".
 fn _json_type_name(v) {
@@ -104,144 +123,104 @@ fn _json_seg_index(seg) {
 
 # szal_json_path: extract a value by dot-separated path. Numeric segments index arrays; others key
 # objects. Mirrors JsonPath::call (json_tools.rs 24-84).
-fn _json_path_handler(args, claims) {
-    var o = _json_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var jv = bayan_json_v_obj_get_by_cstr(o, "json");
-    if (bayan_json_v_is_str(jv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: json"));
-        return str_data(e);
-    }
-    var pv = bayan_json_v_obj_get_by_cstr(o, "path");
-    if (bayan_json_v_is_str(pv) == 0) {
-        var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: path"));
-        return str_data(e2);
-    }
+fn _json_path_handler(args, claims) { return _ans_call(args, &_json_path_run); }
+fn _json_path_run(al, o) {
+    var jv = _sj_get(o, "json");
+    if (bayan_json_v_is_str(jv) == 0) { return _ans_missing(al, "json"); }
+    var pv = _sj_get(o, "path");
+    if (bayan_json_v_is_str(pv) == 0) { return _ans_missing(al, "path"); }
+    var current = bayan_json_v_parse_a(al, bayan_json_v_str(jv));
+    if (current == 0) { return _ans_err(al, SZAL_MCP_VALIDATION, "invalid JSON"); }
 
-    var json_str = bayan_json_v_str(jv);
-    var value = bayan_json_v_parse(json_str);
-    if (value == 0) {
-        var ej = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("invalid JSON"));
-        return str_data(ej);
-    }
-
+    # One segment after the other, up to the first that leads nowhere.
     var path = bayan_json_v_str(pv);
-    var segs = str_split(path, 46);
-    var current = value;
-    var k = 0;
-    var nseg = vec_len(segs);
-    while (k < nseg) {
-        var seg = vec_get(segs, k);
-        k = k + 1;
-        var idx = _json_seg_index(seg);
-        if (idx >= 0) {
+    var d = str_data(path);
+    var n = str_len(path);
+    var from = 0;
+    var i = 0;
+    while (i <= n) {
+        if (i == n || load8(d + i) == 46) {
+            var seg[16];
+            store64(&seg, d + from);
+            store64(&seg + 8, i - from);
+            from = i + 1;
             var next = 0;
-            if (bayan_json_v_is_arr(current) == 1) {
-                if (idx < bayan_json_v_arr_len(current)) { next = bayan_json_v_arr_get(current, idx); }
-            }
-            if (next == 0) {
-                var nb = str_builder_new();
-                str_builder_add_cstr(nb, "index ");
-                str_builder_add_int(nb, idx);
-                str_builder_add_cstr(nb, " not found at '");
-                str_builder_add(nb, seg);
-                str_builder_add_cstr(nb, "'");
-                var en = szal_result_error_typed(SZAL_MCP_NOT_FOUND, str_builder_build(nb));
-                return str_data(en);
+            var idx = _json_seg_index(&seg);
+            if (idx >= 0) {
+                next = bayan_json_v_arr_get(current, idx);
+                if (next == 0) { return _json_no_index(al, idx, &seg); }
+            } else {
+                next = _sj_get_str(current, &seg);
+                if (next == 0) { return _ans_err3(al, SZAL_MCP_NOT_FOUND, "key '", &seg, "' not found"); }
             }
             current = next;
-        } else {
-            var sc = str_cstr(seg);
-            var nx = bayan_json_v_obj_get_by_cstr(current, sc);
-            if (nx == 0) {
-                var kb = str_builder_new();
-                str_builder_add_cstr(kb, "key '");
-                str_builder_add(kb, seg);
-                str_builder_add_cstr(kb, "' not found");
-                var ek = szal_result_error_typed(SZAL_MCP_NOT_FOUND, str_builder_build(kb));
-                return str_data(ek);
-            }
-            current = nx;
         }
+        i = i + 1;
     }
-
-    var r = szal_result_ok_json(current);
-    return str_data(r);
+    return _ans_json(al, current);
 }
 
-# Parse the named string field as JSON, or emit a typed Validation error naming the field. Returns the
-# json_v on success; on failure writes the result cstr to *out_err (a 1-slot cell) and returns 0.
-fn _json_field_or_err(o, field, out_err) {
-    var fv = bayan_json_v_obj_get_by_cstr(o, field);
-    if (bayan_json_v_is_str(fv) == 0) {
-        var mb = str_builder_new();
-        str_builder_add_cstr(mb, "missing required field: ");
-        str_builder_add_cstr(mb, field);
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(mb));
-        store64(out_err, str_data(e));
-        return 0;
-    }
-    var parsed = bayan_json_v_parse(bayan_json_v_str(fv));
-    if (parsed == 0) {
-        var ib = str_builder_new();
-        str_builder_add_cstr(ib, "invalid JSON in '");
-        str_builder_add_cstr(ib, field);
-        str_builder_add_cstr(ib, "'");
-        var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(ib));
-        store64(out_err, str_data(e2));
-        return 0;
-    }
-    return parsed;
+# `index <idx> not found at '<seg>'`.
+fn _json_no_index(al, idx, seg) {
+    var sb = str_builder_new_a(al);
+    if (sb == 0) { return 0; }
+    str_builder_add_cstr_a(al, sb, "index ");
+    str_builder_add_int_a(al, sb, idx);
+    str_builder_add_cstr_a(al, sb, " not found at '");
+    str_builder_add_a(al, sb, seg);
+    str_builder_add_cstr_a(al, sb, "'");
+    return _ans_err_str(al, SZAL_MCP_NOT_FOUND, str_builder_build_a(al, sb));
+}
+
+# Parse the named string field as JSON into out@0, and return 0; or return the Validation error naming the
+# field, with 0 in out@0.
+fn _json_field(al, o, field, out) {
+    store64(out, 0);
+    var fv = _sj_get(o, field);
+    if (bayan_json_v_is_str(fv) == 0) { return _ans_missing(al, field); }
+    var parsed = bayan_json_v_parse_a(al, bayan_json_v_str(fv));
+    store64(out, parsed);
+    if (parsed != 0) { return 0; }
+    return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid JSON in '", str_from_a(al, field), "'");
 }
 
 # szal_json_diff: structural equality + both type names. Mirrors JsonDiff::call (json_tools.rs 104-154).
-fn _json_diff_handler(args, claims) {
-    var o = _json_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var err = alloc(8);
-    store64(err, 0);
-
-    var a = _json_field_or_err(o, "a", err);
-    if (a == 0) { return load64(err); }
-    var b = _json_field_or_err(o, "b", err);
-    if (b == 0) { return load64(err); }
-
-    var equal = _json_eq(a, b);
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("equal"), bayan_json_v_bool_new(equal));
-    bayan_json_v_obj_set(out, str_from("a_type"), bayan_json_v_str_new(str_from(_json_type_name(a))));
-    bayan_json_v_obj_set(out, str_from("b_type"), bayan_json_v_str_new(str_from(_json_type_name(b))));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+fn _json_diff_handler(args, claims) { return _ans_call(args, &_json_diff_run); }
+fn _json_diff_run(al, o) {
+    var a = 0;
+    var b = 0;
+    var why = _json_field(al, o, "a", &a);
+    if (a == 0) { return why; }
+    why = _json_field(al, o, "b", &b);
+    if (b == 0) { return why; }
+    var out = _sj_obj(al);
+    _sj_set(al, out, "equal", _sj_bool(al, _json_eq(al, a, b)));
+    _sj_set(al, out, "a_type", _sj_cstr(al, _json_type_name(a)));
+    _sj_set(al, out, "b_type", _sj_cstr(al, _json_type_name(b)));
+    return _ans_json(al, out);
 }
 
 # szal_json_validate: report whether the input parses + its structure. Mirrors JsonValidate::call
 # (json_tools.rs 181-212). Valid -> {valid,type,size_bytes}; invalid -> {valid,error,position}.
-fn _json_validate_handler(args, claims) {
-    var o = _json_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var jv = bayan_json_v_obj_get_by_cstr(o, "json");
-    if (bayan_json_v_is_str(jv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: json"));
-        return str_data(e);
-    }
-    var json_str = bayan_json_v_str(jv);
-    var value = bayan_json_v_parse(json_str);
+fn _json_validate_handler(args, claims) { return _ans_call(args, &_json_validate_run); }
+fn _json_validate_run(al, o) {
+    var jv = _sj_get(o, "json");
+    if (bayan_json_v_is_str(jv) == 0) { return _ans_missing(al, "json"); }
+    var text = bayan_json_v_str(jv);
+    var ps = alloc_via(al, bayan_json_parse_state_size());
+    var value = bayan_json_v_parse_ctx_a(al, ps, str_data(text), str_len(text));
 
-    var info = bayan_json_v_obj_new();
+    var info = _sj_obj(al);
     if (value != 0) {
-        bayan_json_v_obj_set(info, str_from("valid"), bayan_json_v_bool_new(1));
-        bayan_json_v_obj_set(info, str_from("type"), bayan_json_v_str_new(str_from(_json_type_name(value))));
-        bayan_json_v_obj_set(info, str_from("size_bytes"), bayan_json_v_int_new(str_len(json_str)));
+        _sj_set(al, info, "valid", _sj_bool(al, 1));
+        _sj_set(al, info, "type", _sj_cstr(al, _json_type_name(value)));
+        _sj_set(al, info, "size_bytes", _sj_int(al, str_len(text)));
     } else {
-        bayan_json_v_obj_set(info, str_from("valid"), bayan_json_v_bool_new(0));
-        var emsg = "parse error";
-        if (_json_err_msg != 0) { emsg = _json_err_msg; }
-        bayan_json_v_obj_set(info, str_from("error"), bayan_json_v_str_new(str_from(emsg)));
-        bayan_json_v_obj_set(info, str_from("position"), bayan_json_v_int_new(_json_err_pos));
+        _sj_set(al, info, "valid", _sj_bool(al, 0));
+        _sj_set(al, info, "error", _sj_cstr(al, bayan_json_state_error(ps)));
+        _sj_set(al, info, "position", _sj_int(al, bayan_json_state_error_pos(ps)));
     }
-    var r = szal_result_ok_json(info);
-    return str_data(r);
+    return _ans_json(al, info);
 }
 
 # --- schema property builders ---

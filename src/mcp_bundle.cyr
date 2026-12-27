@@ -3,25 +3,25 @@
 # This comment is the first module of `[lib.mcp]` (cyrius.cyml), so it heads dist/szal-mcp.cyr, the
 # file a consumer vendors. Regenerate the bundle with `cyrius distlib mcp`; CI refuses a stale one.
 #
-# WHAT IS INSIDE: only szal's own modules that szal_all_tools() reaches — json, error, state, uuid,
+# WHAT IS INSIDE: only szal's own modules that szal_all_tools() reaches — bounds, json, error, state, uuid,
 # md5, step, condition, flow, mcp, mcp_pool and the 15 mcp_tools_* groups. No bote-core, majra,
 # ai-hwaccel or stdlib: the consumer supplies those, and already has them.
 #
 # INCLUDE, IN THIS ORDER, BEFORE THIS FILE:
 #   1. the stdlib leaves named in dist/szal-mcp.deps (`cyrius deps` reads that sidecar; a raw-include
-#      consumer includes each lib/<leaf>.cyr itself) — szal 2.4.0 builds and tests against the cyrius
+#      consumer includes each lib/<leaf>.cyr itself) — szal 2.4.1 builds and tests against the cyrius
 #      6.7.24 snapshot, and does not compile below 6.7.22 (sys_getcwd). From bayan 1.11.1 (cyrius
 #      6.7.18) a JSON document with a duplicate object key or a malformed number (`01`) does not
 #      parse; a tool given such arguments returns `invalid arguments: <reason> at byte <n>` (szal
 #      2.3.1+; ADR 0003, parity-notes §25) — 2.3.0 and older ran on their defaults instead;
-#   2. bote-core (its dist/bote-core.cyr, the [lib.core] cut) — szal 2.4.0 builds and tests against
+#   2. bote-core (its dist/bote-core.cyr, the [lib.core] cut) — szal 2.4.1 builds and tests against
 #      3.9.0, which needs cyrius >= 6.7.21 and `lib/sakshi.cyr` in scope (bote-core's own requires
 #      block omits it). szal needs bote-core >= 3.1.3, where bote's error tags became BOTE_ERR_*.
 #      From bote 3.4.8 the dispatcher checks each argument against the tool's schema (types, enums,
 #      bounds) before the handler runs, and audits an `isError` result as a failure. Use >= 3.8.6:
 #      from it bote refuses a request that names a key twice (-32600) before dispatch; through 3.8.5
 #      it read the FIRST of the two and handed the handler both;
-#   3. majra (its dist/majra.cyr) — szal 2.4.0 builds and tests against 2.13.1, and calls only
+#   3. majra (its dist/majra.cyr) — szal 2.4.1 builds and tests against 2.13.1, and calls only
 #      ratelimit_new / ratelimit_check. Below 2.7.0 majra keyed its buckets on the caller's key
 #      POINTER, so szal's per-request keys got a fresh bucket every call and nothing was ever
 #      rate-limited;
@@ -42,10 +42,18 @@
 #   szal_register_tools()             a fresh szal-owned dispatcher (Rust's register_tools)
 #   szal_register_tools_with(a, e)    the same with audit / event sinks (Rust's register_tools_with)
 #
+# WHAT ONE CALL MAY TAKE (2.4.1; docs/guides/limits.md). A call works in memory of its own, 512 MiB at most,
+# and gives it back: what stays on alloc()'s heap is its answer, 16 MiB at most. (A few dozen bytes more for a
+# time as text, and for the reason a program did not start.) A call past a limit is an error of the tool, and so
+# is a refused allocation. How deep a tool recurses does not depend on how long its input is: JSON nests 128
+# levels at most, a formula 256. No tool waits without end: szal_exec, szal_port_check and szal_http take a time
+# limit of ten minutes at most, and a program that a tool starts for itself (git, which, getent) has two.
+#
 # THE TOOLS ACT ON THE HOST. A path given to a file tool must lie in the process working directory
 # (szal_validate_path), but a symlink in there is followed wherever it leads; szal_exec runs a program
 # without a shell and refuses `/` and `..` in its name, and what it starts has an empty stdin, two pipes
-# and none of the consumer's other descriptors (2.4.0); git refs may not start with `-`; szal_http refuses
+# and none of the consumer's other descriptors (2.4.0), and a session of its own; at its time limit it is
+# killed, with every process below it (2.4.1); git refs may not start with `-`; szal_http refuses
 # non-http(s) schemes and a host that is a loopback, link-local, private or cloud-metadata address, but it
 # does not look a name up: one that leads to such an address is asked (parity-notes §23); HTTP, DNS and port
 # checks are rate-limited per host.

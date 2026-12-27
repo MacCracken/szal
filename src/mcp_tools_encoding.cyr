@@ -15,88 +15,68 @@ enum EncodingTools {
     MAX_UUID_COUNT = 100;
 }
 
-# Parse a handler's args (a NUL-terminated cstr from the bote ABI) into a json_v object. bayan's
-# parser takes a Str, so wrap the cstr first; 0 on parse error (handlers then see absent fields).
-fn _parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
 # szal_uuid handler: generate `count` (default 1, capped 100) UUID v4s. count==1 -> the bare string;
 # otherwise a JSON array. Mirrors UuidGen::call (encoding_tools.rs 25-44).
-fn _uuid_handler(args, claims) {
-    var o = _parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
+fn _uuid_handler(args, claims) { return _ans_call(args, &_uuid_run); }
+fn _uuid_run(al, o) {
     var count = 1;
-    var cv = bayan_json_v_obj_get_by_cstr(o, "count");
+    var cv = _sj_get(o, "count");
     if (_szal_json_is_u64(cv) == 1) { count = _szal_json_int(cv); }
     if (count > MAX_UUID_COUNT) { count = MAX_UUID_COUNT; }
 
     if (count == 1) {
         var hi, lo = szal_uuid_generate();
-        var r = szal_result_ok(str_from(uuid_to_cstr(hi, lo)));
-        return str_data(r);
+        return _ans_ok(al, _uuid_to_str_a(al, hi, lo));
     }
 
-    var arr = bayan_json_v_arr_new();
+    var arr = _sj_arr(al);
     var i = 0;
     while (i < count) {
         var h, l = szal_uuid_generate();
-        var u_c = uuid_to_cstr(h, l);
-        var u = str_from(u_c);
-        bayan_json_v_arr_push(arr, bayan_json_v_str_new(u));
+        _sj_push(al, arr, _sj_str(al, _uuid_to_str_a(al, h, l)));
         i = i + 1;
     }
-    var rj = szal_result_ok_json(arr);
-    return str_data(rj);
+    return _ans_json(al, arr);
 }
 
 # szal_base64 handler: encode (default) or decode `input`. Missing input -> Validation error; an
 # unknown operation -> Validation error. Mirrors Base64Tool::call (encoding_tools.rs 63-104).
-fn _base64_handler(args, claims) {
-    var o = _parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var iv = bayan_json_v_obj_get_by_cstr(o, "input");
-    if (bayan_json_v_is_str(iv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: input"));
-        return str_data(e);
-    }
+fn _base64_handler(args, claims) { return _ans_call(args, &_base64_run); }
+fn _base64_run(al, o) {
+    var iv = _sj_get(o, "input");
+    if (bayan_json_v_is_str(iv) == 0) { return _ans_missing(al, "input"); }
     var input = bayan_json_v_str(iv);
-
-    var op = "encode";
-    var opv = bayan_json_v_obj_get_by_cstr(o, "operation");
-    if (bayan_json_v_is_str(opv) == 1) { op = str_cstr(bayan_json_v_str(opv)); }
-
-    if (streq(op, "encode") == 1) {
-        var enc = base64_encode(str_data(input), str_len(input));
-        var es = str_from(enc);
-        var re = szal_result_ok(es);
-        return str_data(re);
-    }
-    if (streq(op, "decode") == 1) {
-        # A {ptr, len} pair (the bytes may contain NULs), or 0 for input that is not base64.
-        var dec = base64_decode(str_data(input), str_len(input));
-        if (dec == 0) {
-            var db = str_builder_new();
-            str_builder_add_cstr(db, "base64 decode error: ");
-            str_builder_add_cstr(db, bayan_base64_last_error());
-            var de = szal_result_error_typed(SZAL_MCP_INTERNAL, str_builder_build(db));
-            return str_data(de);
+    var encode = 1;
+    var opv = _sj_get(o, "operation");
+    if (bayan_json_v_is_str(opv) == 1) {
+        var op = bayan_json_v_str(opv);
+        if (str_eq_cstr(op, "decode") == 1) { encode = 0; }
+        elif (str_eq_cstr(op, "encode") == 0) {
+            return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid operation: ", op, "");
         }
-        var ds = str_new(load64(dec), load64(dec + 8));
-        if (_szal_utf8_ok(ds) == 0) {
-            var du = szal_result_error_typed(SZAL_MCP_INTERNAL, str_from("decoded bytes are not valid UTF-8"));
-            return str_data(du);
-        }
-        var rd = szal_result_ok(ds);
-        return str_data(rd);
     }
 
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "invalid operation: ");
-    str_builder_add_cstr(sb, op);
-    var rv = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(sb));
-    return str_data(rv);
+    if (encode == 1) {
+        if (bayan_base64_encode_len(str_len(input)) > SZAL_MAX_ANSWER) { return _call_refuse(al, SZAL_CALL_ANSWER); }
+        var enc = bayan_base64_encode_a(al, str_data(input), str_len(input));
+        if (enc == 0) { return 0; }
+        return _ans_ok(al, str_from_a(al, enc));
+    }
+    # A {ptr, len} pair (the bytes may contain NULs), or 0 for input that is not base64.
+    var dec = bayan_base64_decode_a(al, str_data(input), str_len(input));
+    if (dec == 0) {
+        return _ans_err3(al, SZAL_MCP_INTERNAL, "base64 decode error: ", _base64_why(al), "");
+    }
+    var ds = str_new_a(al, load64(dec), load64(dec + 8));
+    if (_szal_utf8_ok(ds) == 0) { return _ans_err(al, SZAL_MCP_INTERNAL, "decoded bytes are not valid UTF-8"); }
+    return _ans_ok(al, ds);
+}
+
+# bayan's reason for refusing a text, without the "base64: " that begins it.
+fn _base64_why(al) {
+    var why = bayan_base64_last_error();
+    if (memeq(why, "base64: ", 8) == 1) { why = why + 8; }
+    return str_from_a(al, why);
 }
 
 # Build the szal_uuid property schema (one optional "count" integer).

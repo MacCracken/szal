@@ -80,6 +80,14 @@ fn szal_get_err_msg() {
     return str_new(&_szal_err_msg_buf, _szal_err_msg_len);
 }
 
+# szal_get_err_msg as a copy of its own, through the Allocator `al`; 0 when refused.
+fn _szal_err_msg_a(al) {
+    var text[16];
+    store64(&text, &_szal_err_msg_buf);
+    store64(&text + 8, _szal_err_msg_len);
+    return str_clone_a(al, &text);
+}
+
 # Clear the last-error detail. Returns 0.
 fn szal_clear_err_msg() {
     _szal_err_msg_len = 0;

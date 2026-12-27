@@ -11,100 +11,70 @@ enum StateTools {
     STATE_COUNT = 8;
 }
 
-fn _state_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
 # JSON array of the snake_case names of every state `st` may transition to.
-fn _state_transitions_arr(st) {
-    var arr = bayan_json_v_arr_new();
+fn _state_transitions_arr(al, st) {
+    var arr = _sj_arr(al);
     var t = 0;
     while (t < STATE_COUNT) {
-        if (state_valid_transition(st, t) == 1) {
-            var nm = state_name(t);
-            bayan_json_v_arr_push(arr, bayan_json_v_str_new(str_from(nm)));
-        }
+        if (state_valid_transition(st, t) == 1) { _sj_push(al, arr, _sj_cstr(al, state_name(t))); }
         t = t + 1;
     }
     return arr;
 }
 
 # szal_state_check: terminal-ness + valid transitions of a state. Mirrors StateCheck::call (state_tools.rs 41-76).
-fn _state_check_handler(args, claims) {
-    var o = _state_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var sv = bayan_json_v_obj_get_by_cstr(o, "state");
-    if (bayan_json_v_is_str(sv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: state"));
-        return str_data(e);
-    }
+fn _state_check_handler(args, claims) { return _ans_call(args, &_state_check_run); }
+fn _state_check_run(al, o) {
+    var sv = _sj_get(o, "state");
+    if (bayan_json_v_is_str(sv) == 0) { return _ans_missing(al, "state"); }
     var ss = bayan_json_v_str(sv);
-    var st = state_from_name(str_cstr(ss));
-    if (st < 0) {
-        var ib = str_builder_new();
-        str_builder_add_cstr(ib, "invalid state: ");
-        str_builder_add(ib, ss);
-        var ie = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(ib));
-        return str_data(ie);
-    }
+    var st = state_from_name(_cstr_a(al, ss));
+    if (st < 0) { return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid state: ", ss, ""); }
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("state"), bayan_json_v_str_new(ss));
-    bayan_json_v_obj_set(out, str_from("is_terminal"), bayan_json_v_bool_new(state_is_terminal(st)));
-    bayan_json_v_obj_set(out, str_from("valid_transitions"), _state_transitions_arr(st));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "state", _sj_str(al, ss));
+    _sj_set(al, out, "is_terminal", _sj_bool(al, state_is_terminal(st)));
+    _sj_set(al, out, "valid_transitions", _state_transitions_arr(al, st));
+    return _ans_json(al, out);
 }
 
 # Read a state field as a parsed WorkflowState, or -1 if missing/invalid.
-fn _state_field(o, field) {
-    var fv = bayan_json_v_obj_get_by_cstr(o, field);
+fn _state_field(al, o, field) {
+    var fv = _sj_get(o, field);
     if (bayan_json_v_is_str(fv) == 0) { return (0 - 1); }
-    return state_from_name(str_cstr(bayan_json_v_str(fv)));
+    return state_from_name(_cstr_a(al, bayan_json_v_str(fv)));
 }
 
 # szal_state_transition: is from->to a valid transition? Mirrors StateTransition::call (state_tools.rs 94-131).
-fn _state_transition_handler(args, claims) {
-    var o = _state_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var from = _state_field(o, "from");
-    if (from < 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing or invalid 'from' state"));
-        return str_data(e);
-    }
-    var to = _state_field(o, "to");
-    if (to < 0) {
-        var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing or invalid 'to' state"));
-        return str_data(e2);
-    }
+fn _state_transition_handler(args, claims) { return _ans_call(args, &_state_transition_run); }
+fn _state_transition_run(al, o) {
+    var from = _state_field(al, o, "from");
+    if (from < 0) { return _ans_err(al, SZAL_MCP_VALIDATION, "missing or invalid 'from' state"); }
+    var to = _state_field(al, o, "to");
+    if (to < 0) { return _ans_err(al, SZAL_MCP_VALIDATION, "missing or invalid 'to' state"); }
 
-    var from_s = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(o, "from"));
-    var to_s = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(o, "to"));
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("from"), bayan_json_v_str_new(from_s));
-    bayan_json_v_obj_set(out, str_from("to"), bayan_json_v_str_new(to_s));
-    bayan_json_v_obj_set(out, str_from("valid"), bayan_json_v_bool_new(state_valid_transition(from, to)));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "from", _sj_str(al, bayan_json_v_str(_sj_get(o, "from"))));
+    _sj_set(al, out, "to", _sj_str(al, bayan_json_v_str(_sj_get(o, "to"))));
+    _sj_set(al, out, "valid", _sj_bool(al, state_valid_transition(from, to)));
+    return _ans_json(al, out);
 }
 
 # szal_state_lifecycle: the full FSM as an array of {state, is_terminal, transitions_to}. Mirrors
 # StateLifecycle::call (state_tools.rs 146-158).
-fn _state_lifecycle_handler(args, claims) {
-    var arr = bayan_json_v_arr_new();
+fn _state_lifecycle_handler(args, claims) { return _ans_plain(&_state_lifecycle_run); }
+fn _state_lifecycle_run(al, args) {
+    var arr = _sj_arr(al);
     var s = 0;
     while (s < STATE_COUNT) {
-        var obj = bayan_json_v_obj_new();
-        var nm = state_name(s);
-        bayan_json_v_obj_set(obj, str_from("state"), bayan_json_v_str_new(str_from(nm)));
-        bayan_json_v_obj_set(obj, str_from("is_terminal"), bayan_json_v_bool_new(state_is_terminal(s)));
-        bayan_json_v_obj_set(obj, str_from("transitions_to"), _state_transitions_arr(s));
-        bayan_json_v_arr_push(arr, obj);
+        var obj = _sj_obj(al);
+        _sj_set(al, obj, "state", _sj_cstr(al, state_name(s)));
+        _sj_set(al, obj, "is_terminal", _sj_bool(al, state_is_terminal(s)));
+        _sj_set(al, obj, "transitions_to", _state_transitions_arr(al, s));
+        _sj_push(al, arr, obj);
         s = s + 1;
     }
-    var r = szal_result_ok_json(arr);
-    return str_data(r);
+    return _ans_json(al, arr);
 }
 
 # --- schema property builders ---

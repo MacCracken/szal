@@ -1,0 +1,949 @@
+# szal_bounds.tcyr — what one call may take (src/bounds.cyr), and what is built on it: the memory of a call,
+# the sort, the search, the length of a document before it is printed (src/json.cyr), a flow's cycle check
+# (src/flow.cyr), and conditions and templates (src/condition.cyr). What the tools make of it is in
+# tests/szal_tool_limits.tcyr and tests/szal_tool_refused.tcyr.
+#
+# What may not recurse with its input is run on a stack of 1 MiB, hoosh's for a request.
+#
+#   cyrius build --strict --no-deps tests/szal_bounds.tcyr build/test_bounds
+#   ./build/test_bounds
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/freelist.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/hashmap.cyr"
+include "lib/syscalls.cyr"
+include "lib/tagged.cyr"
+include "lib/result.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+include "lib/io.cyr"
+include "lib/bayan.cyr"
+include "lib/chrono.cyr"
+include "lib/thread.cyr"
+include "src/json.cyr"
+include "src/error.cyr"
+include "src/uuid.cyr"
+include "src/step.cyr"
+include "src/condition.cyr"
+include "src/flow.cyr"
+
+# Run `fp` (fn(arg) -> i64) on a thread with a stack of 1 MiB and return what it returns.
+fn _on_small_stack(fp, arg) {
+    var cell = alloc(24);
+    store64(cell, fp);
+    store64(cell + 8, arg);
+    store64(cell + 16, 0 - 1);
+    THREAD_STACK_SIZE = 1048576;
+    var t = thread_create(&_small_stack_run, cell);
+    thread_join(t);
+    return load64(cell + 16);
+}
+fn _small_stack_run(cell) {
+    store64(cell + 16, fncall1(load64(cell), load64(cell + 8)));
+    return 0;
+}
+
+# --- the memory of a call ---
+
+fn t_memory() {
+    var al = _call_open();
+    assert(al != 0, "opened");
+    var a = alloc_via(al, 5);
+    var b = alloc_via(al, 1);
+    assert_eq(b - a, 8, "blocks stand on 8 bytes");
+    assert_eq(alloc_via(al, 0), 0, "no block of 0 bytes");
+    assert_eq(alloc_via(al, 0 - 5), 0, "nor of fewer");
+    assert_eq(_call_why(al), 0, "and neither refuses the call");
+    assert_eq(alloc_via(al, 0x7FFFFFFFFFFFFFFF), 0, "none as long as an i64 can say");
+    _call_close(al);
+    al = _call_open();
+
+    # Many small ones, each written whole: none overlaps another, across the chunks.
+    var v = vec_new();
+    var i = 0;
+    while (i < 30000) {
+        var p = alloc_via(al, 40);
+        memset(p, i & 0xFF, 40);
+        vec_push(v, p);
+        i = i + 1;
+    }
+    var bad = 0;
+    i = 0;
+    while (i < 30000) {
+        var q = vec_get(v, i);
+        if (load8(q) != (i & 0xFF) || load8(q + 39) != (i & 0xFF)) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "30,000 blocks hold what was written to them");
+
+    # A large one has a chunk to itself, and freeing it gives that back; freeing a small one does nothing.
+    var before = load64(al + SZAL_CALL_TAKEN);
+    var big = alloc_via(al, 2000000);
+    memset(big, 7, 2000000);
+    assert_eq(load64(al + SZAL_CALL_TAKEN) - before, 2000000 + SZAL_CALL_HEAD, "2,000,000 bytes are counted");
+    var other = alloc_via(al, 3000000);
+    free_via(al, big);
+    assert_eq(load64(al + SZAL_CALL_TAKEN) - before, 3000000 + SZAL_CALL_HEAD, "and given back when freed");
+    free_via(al, vec_get(v, 5));
+    assert_eq(load8(vec_get(v, 5)), 5, "a small one stays");
+    var grown = realloc_via(al, other, 3000000, 4000000);
+    assert_eq(load64(al + SZAL_CALL_TAKEN) - before, 4000000 + SZAL_CALL_HEAD, "a grown one replaces the old");
+    free_via(al, grown);
+    assert_eq(load64(al + SZAL_CALL_BIGS), 0, "none is left");
+    # Three, freed from the middle: the other two are still a list.
+    var x = alloc_via(al, 2000000);
+    var y = alloc_via(al, 2000000);
+    var z = alloc_via(al, 2000000);
+    free_via(al, y);
+    free_via(al, x);
+    assert_eq(load64(al + SZAL_CALL_BIGS), z - SZAL_CALL_HEAD, "the last one stands alone");
+    assert_eq(load64(z - SZAL_CALL_HEAD), 0, "with none behind it");
+    free_via(al, z);
+    assert_eq(load64(al + SZAL_CALL_TAKEN), before, "and all are given back");
+    _call_close(al);
+    return 0;
+}
+
+# A block grown through the Allocator keeps its bytes, and a shrunk one what fits.
+fn t_memory_realloc() {
+    var al = _call_open();
+    var p = alloc_via(al, 16);
+    memcpy(p, "0123456789abcdef", 16);
+    var q = realloc_via(al, p, 16, 64);
+    assert_eq(memeq(q, "0123456789abcdef", 16), 1, "grown");
+    var next = load64(al + SZAL_CALL_NEXT);
+    store64(next + 8, 77);
+    q = realloc_via(al, q, 16, 4);
+    assert_eq(memeq(q, "0123", 4), 1, "shrunk");
+    assert_eq(load64(next + 8), 77, "and nothing is written behind it");
+    assert_eq(realloc_via(al, q, 4, SZAL_MAX_CALL_MEMORY + 1), 0, "one that is refused is 0");
+    assert_eq(memeq(q, "0123", 4), 1, "and the old one stays");
+    _call_close(al);
+    return 0;
+}
+
+# A text too long for the reserve, once the call has been refused: no text, and no write through 0.
+fn t_text_refused() {
+    var al = _call_open();
+    var long = alloc(100000);
+    memset(long, 97, 100000);
+    var s = str_new(long, 100000);
+    assert_eq(strlen(_cstr_a(al, s)), 100000, "as a C string");
+    var t = _text3_a(al, "<<", s, ">");
+    assert_eq(str_len(t), 100003, "between two others");
+    assert(str_starts_with(t, str_from("<<a")) == 1 && str_ends_with(t, str_from("a>")) == 1, "in this order");
+    _call_refuse(al, SZAL_CALL_NO_MEMORY);
+    assert_eq(strlen(_cstr_a(al, s)), 0, "refused: an empty one");
+    assert_eq(_text3_a(al, "<<", s, ">"), 0, "refused: none");
+    _call_close(al);
+    return 0;
+}
+
+# Past the limit, and when the freelist refuses, the call is refused: large requests get 0, small ones are
+# served from the reserve until that is used up, and the first reason stays.
+fn t_memory_refused() {
+    var al = _call_open();
+    assert_eq(alloc_via(al, SZAL_MAX_CALL_MEMORY + 1), 0, "more than a call may have");
+    assert_eq(_call_why(al), SZAL_CALL_MEMORY, "is refused as that");
+    assert_eq(_call_refuse(al, SZAL_CALL_ANSWER), 0, "another reason");
+    assert_eq(_call_why(al), SZAL_CALL_MEMORY, "does not replace it");
+    _call_close(al);
+
+    # The limit counts a block with its header, and is met to the byte. (Nothing is written to it.)
+    al = _call_open();
+    var all = alloc_via(al, SZAL_MAX_CALL_MEMORY - SZAL_CALL_HEAD);
+    assert(all != 0, "all that a call may have, in one piece");
+    free_via(al, all);
+    assert_eq(alloc_via(al, SZAL_MAX_CALL_MEMORY - SZAL_CALL_HEAD + 1), 0, "a byte more");
+    assert_eq(_call_why(al), SZAL_CALL_MEMORY, "is too much");
+    _call_close(al);
+
+    # In pieces: 40 of 16 MiB are 640 MiB, and 31 fit. They are not written to, so they cost no memory.
+    al = _call_open();
+    var got = 0;
+    var i = 0;
+    while (i < 40) {
+        if (alloc_via(al, 16777216) != 0) { got = got + 1; }
+        i = i + 1;
+    }
+    assert_eq(got, 31, "the limit counts all of them");
+    assert_eq(_call_why(al), SZAL_CALL_MEMORY, "and is why the 32nd is refused");
+    _call_close(al);
+
+    al = _call_open();
+    fl_fail_after(0);
+    assert_eq(alloc_via(al, 20000), 0, "the freelist refuses");
+    assert_eq(_call_why(al), SZAL_CALL_NO_MEMORY, "is no memory");
+    var last = 0;
+    var n = 0;
+    var p = alloc_via(al, 64);
+    while (p != 0) {
+        memset(p, 1, 64);
+        last = p;
+        n = n + 1;
+        p = alloc_via(al, 64);
+    }
+    fl_fail_after(0 - 1);
+    assert_eq(alloc_via(al, 20000), 0, "a call that has been refused stays so");
+    var first_part = SZAL_CALL_BLOCK - SZAL_CALL_RESERVE - SZAL_CALL_FIRST;
+    assert_eq(n, first_part / 64 + SZAL_CALL_RESERVE / 64,
+      "the rest of the block and the reserve serve small requests");
+    assert(last + 64 <= al + SZAL_CALL_BLOCK, "and end where the block does");
+    _call_close(al);
+
+    fl_fail_after(0);
+    assert_eq(_call_open(), 0, "no block, no call");
+    fl_fail_after(0 - 1);
+    return 0;
+}
+
+# The pages of this process that are in memory: the second number of /proc/self/statm.
+fn _resident() {
+    var buf[128];
+    var n = file_read_all("/proc/self/statm", &buf, 127);
+    store8(&buf + n, 0);
+    var i = 0;
+    while (load8(&buf + i) != 32) { i = i + 1; }
+    return atoi(&buf + i + 1);
+}
+
+# What a call takes goes back to the system: after 200 calls of 8 MiB in one piece and 1 MB in a thousand, all
+# of it written, the process is as large as after the first.
+fn t_memory_returns() {
+    var i = 0;
+    var ok = 0;
+    var pages = 0;
+    while (i < 200) {
+        var al = _call_open();
+        var p = alloc_via(al, 8388608);
+        if (p != 0) {
+            memset(p, 1, 8388608);
+            ok = ok + 1;
+        }
+        var k = 0;
+        while (k < 1000) { memset(alloc_via(al, 1000), 1, 1000); k = k + 1; }
+        _call_close(al);
+        i = i + 1;
+        if (i == 1) { pages = _resident(); }
+    }
+    assert_eq(ok, 200, "200 calls of 8 MiB");
+    assert(_resident() < pages + 256, "leave no more than 1 MiB behind");
+    # A large block that is freed goes back at once, and not at the end of the call.
+    var one = _call_open();
+    i = 0;
+    while (i < 40) {
+        var block = alloc_via(one, 8388608);
+        memset(block, 1, 8388608);
+        free_via(one, block);
+        i = i + 1;
+    }
+    assert(_resident() < pages + 4096, "40 times 8 MiB in one call");
+    _call_close(one);
+    return 0;
+}
+
+# --- the sort ---
+
+fn _by_value(ctx, x, y) {
+    store64(ctx, load64(ctx) + 1);
+    return load64(x) - load64(y);
+}
+# Records {key@0, place@8}: the order of the keys, and the order of the places within equal keys.
+fn _sorted(n, seed, spread) {
+    var recs = alloc(n * 16 + 16);
+    var a = alloc(n * 8 + 8);
+    var tmp = alloc(n * 8 + 8);
+    var i = 0;
+    while (i < n) {
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+        store64(recs + i * 16, (seed >> 8) % spread);
+        store64(recs + i * 16 + 8, i);
+        store64(a + i * 8, recs + i * 16);
+        i = i + 1;
+    }
+    var count = 0;
+    _szal_sort(a, tmp, n, &_by_value, &count);
+    i = 1;
+    while (i < n) {
+        var x = load64(a + i * 8 - 8);
+        var y = load64(a + i * 8);
+        if (load64(x) > load64(y)) { return 0 - 1; }
+        if (load64(x) == load64(y) && load64(x + 8) > load64(y + 8)) { return 0 - 2; }
+        i = i + 1;
+    }
+    return count;
+}
+fn t_sort() {
+    var n = 0;
+    var bad = 0;
+    while (n < 70) {
+        if (_sorted(n, n + 1, 10) < 0) { bad = bad + 1; }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "0 to 69 words, in order, and equal ones in the order they came");
+    assert(_sorted(100000, 7, 1000000) > 0, "100,000 words");
+    # At most n compares in each of the 17 passes.
+    assert(_sorted(100000, 7, 1000000) <= 1700000, "in no more than n log n compares");
+    assert(_sorted(100000, 7, 1) <= 1700000, "also when all are equal");
+    return 0;
+}
+
+fn t_str_order() {
+    assert(_str_order(str_from("abc"), str_from("abd")) < 0, "abc < abd");
+    assert(_str_order(str_from("b"), str_from("abd")) > 0, "b > abd");
+    assert(_str_order(str_from("ab"), str_from("abc")) < 0, "a text comes before one it begins");
+    assert_eq(_str_order(str_from(""), str_from("")), 0, "empty ones are equal");
+    assert_eq(_str_order(str_from("0123456789"), str_from("0123456789")), 0, "equal past 8 bytes");
+    assert(_str_order(str_from("0123456789"), str_from("0123456780")) > 0, "different past 8 bytes");
+    assert(_str_order(str_from("\x80"), str_from("\x7F")) > 0, "bytes count as 0 to 255");
+    return 0;
+}
+
+# --- the search ---
+
+fn _naive_find(d, from, n, nd, nn) {
+    var i = from;
+    while (i + nn <= n) {
+        if (memeq(d + i, nd, nn) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+# Texts and needles of the letters a and b, where a search has to fall back a lot: 20,000 of them against
+# comparing at each place.
+fn t_find() {
+    var seed = 11;
+    var bad = 0;
+    var found = 0;
+    var k = 0;
+    var text[64];
+    var needle[16];
+    while (k < 20000) {
+        var i = 0;
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+        var n = (seed >> 9) % 60;
+        while (i < n) {
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+            store8(&text + i, 97 + ((seed >> 12) & 1));
+            i = i + 1;
+        }
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+        var nn = 1 + (seed >> 9) % 10;
+        i = 0;
+        while (i < nn) {
+            seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF;
+            store8(&needle + i, 97 + ((seed >> 12) & 1));
+            i = i + 1;
+        }
+        var from = 0;
+        if (n > 0) { from = k % n; }
+        var want = _naive_find(&text, from, n, &needle, nn);
+        var t = _find_table_a(default_alloc(), &needle, nn);
+        if (_find(&text, from, n, &needle, nn, t) != want) { bad = bad + 1; }
+        if (want >= 0) { found = found + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "each needle is found where comparing finds it");
+    assert(found > 2000 && found < 18000, "some are there and some are not");
+    return 0;
+}
+
+# --- the length of a document before it is printed ---
+
+# What _sj_len says of the document `json` against what bayan prints, escaped once more.
+fn _len_right(json) {
+    var v = bayan_json_v_parse(str_from(json));
+    var text = bayan_json_v_build_pretty(v, 2);
+    var len = _szal_text_len(str_data(text), str_len(text), 0);
+    assert_eq(_sj_len(v, 0), len, json);
+    # The text put into a string is that long, and reads back as itself.
+    var p = alloc(len + 3);
+    store8(p, 34);
+    var end = _szal_text_put(p + 1, str_data(text), str_len(text));
+    assert_eq(end - p - 1, len, "written");
+    store8(end, 34);
+    store8(end + 1, 0);
+    var back = bayan_json_v_parse(str_from(p));
+    assert_eq(str_eq(bayan_json_v_str(back), text), 1, "and read back");
+    return 0;
+}
+fn t_len() {
+    _len_right("null");
+    _len_right("true");
+    _len_right("false");
+    _len_right("0");
+    _len_right("-9223372036854775808");
+    _len_right("9223372036854775808");
+    _len_right("9999999999999999999");
+    _len_right("10000000000000000000");
+    _len_right("18446744073709551615");
+    _len_right("1.5");
+    _len_right("-0.0");
+    _len_right("1e300");
+    _len_right("5e-324");
+    _len_right("\"\"");
+    _len_right("[]");
+    _len_right("{}");
+    _len_right("[1]");
+    _len_right("[1,2,[3,[4,{}],[]],5]");
+    _len_right("{\"a\":1,\"b\":{\"c\":[true,null,\"x\"]},\"\":[]}");
+    _len_right("\"quote \\\" back \\\\ slash \\/ and \\b\\f\\n\\r\\t\\u0000\\u0001\\u001f\\u007f\"");
+    _len_right("{\"k\\\"\\n\":\"v\\\\\"}");
+    _len_right("[\"caf\\u00e9 \\u65e5\\ud83d\\ude00\", \"12345678\", \"1234567\\\"9012345\\u0002\"]");
+    return 0;
+}
+
+# Every byte by itself, in a string and in a string in a string, against bayan's own printer.
+fn t_text_len() {
+    var bad = 0;
+    var c = 0;
+    var buf[32];
+    while (c < 128) {
+        memset(&buf, 97, 32);
+        store8(&buf + 11, c);
+        var once = bayan_json_v_build(bayan_json_v_str_new(str_new(&buf, 20)));
+        var twice = bayan_json_v_build(bayan_json_v_str_new(once));
+        if (_szal_text_len(&buf, 20, 0) != str_len(once) - 2) { bad = bad + 1; }
+        # Written, it is what bayan wrote between the quotes.
+        var p = alloc(64);
+        var end = _szal_text_put(p, &buf, 20);
+        if (end - p != str_len(once) - 2 || memeq(p, str_data(once) + 1, end - p) == 0) { bad = bad + 1; }
+        # The quotes of the inner string are `\"` each in the outer one.
+        if (_szal_text_len(&buf, 20, 1) != str_len(twice) - 6) { bad = bad + 1; }
+        c = c + 1;
+    }
+    assert_eq(bad, 0, "each byte below 0x80");
+    # A byte from 0x80 on, by itself among others, is no text, wherever it stands in a word.
+    while (c < 256) {
+        memset(&buf, 97, 32);
+        store8(&buf + c % 20, c);
+        var q = alloc(64);
+        var stop = _szal_text_put(q, &buf, 20);
+        if (_szal_text_len(&buf, 20, 0) != 22 || stop - q != 22) { bad = bad + 1; }
+        if (memeq(q + c % 20, "\xEF\xBF\xBD", 3) == 0) { bad = bad + 1; }
+        c = c + 1;
+    }
+    assert_eq(bad, 0, "each byte from 0x80 on");
+    assert_eq(_szal_text_len("a\xFFz", 3, 0), 5, "a byte that is no text counts as U+FFFD");
+    assert_eq(_szal_text_len("\xE2\x82z\xC3\xA9", 5, 1), 6, "a character cut short as one");
+    return 0;
+}
+
+# What a document of 2 MB would print to is known without printing its 252 MB.
+fn t_len_large() {
+    var n = 1000000;
+    var p = alloc(n * 2 + 300);
+    memset(p, 91, 125);
+    var i = 0;
+    while (i < n) {
+        store8(p + 125 + i * 2, 49);
+        store8(p + 126 + i * 2, 44);
+        i = i + 1;
+    }
+    store8(p + 125 + n * 2, 49);
+    memset(p + 126 + n * 2, 93, 125);
+    store8(p + 251 + n * 2, 0);
+    var al = _call_open();
+    var v = bayan_json_v_parse_a(al, str_from(p));
+    assert(v != 0, "125 arrays around 1,000,001 numbers");
+    var taken = load64(al + SZAL_CALL_TAKEN);
+    # Each number has a line of its own, `\n` and 250 spaces, then `1`, and a comma but for the last. Each
+    # bracket but the first has a line too, indented by its level.
+    assert_eq(_sj_len(v, 0), 1000001 * 254 - 1 + 125 * 2 + 124 * 2 + 124 * 125 + 125 * 2 + 124 * 125, "252 MB");
+    assert_eq(load64(al + SZAL_CALL_TAKEN), taken, "and it takes no memory");
+    _call_close(al);
+    return 0;
+}
+
+# --- a flow's cycle check ---
+
+# A flow of `n` steps, each waiting for the next one; with `cycle` 1 the last waits for the first.
+fn _chain(n, cycle) {
+    var f = flow_new(str_from("chain"), FLOW_DAG);
+    var i = 0;
+    while (i < n) {
+        var s = step_new(str_from("s"));
+        store64(s + SD_ID_HI, i + 1);
+        store64(s + SD_ID_LO, 0 - i);
+        if (i + 1 < n) { step_depends_on_add(s, i + 2, 0 - i - 1); } elif (cycle == 1) { step_depends_on_add(s, 1, 0); }
+        flow_add_step(f, s);
+        i = i + 1;
+    }
+    return f;
+}
+# 0 for a valid flow, else its error's code.
+fn _verdict(f) {
+    var t, v = flow_validate(f);
+    if (is_ok(t) == 1) { return 0; }
+    return v;
+}
+# Through 2.4.0 a chain of 8,179 steps overflowed a stack of 1 MiB.
+fn t_flow_chain() {
+    assert_eq(_on_small_stack(&_verdict, _chain(100000, 0)), 0, "a chain of 100,000 steps is valid");
+    assert_eq(_on_small_stack(&_verdict, _chain(100000, 1)), SZAL_ERR_CYCLE, "and closed to a ring it is a cycle");
+    assert_streq(str_cstr(szal_get_err_msg()), "chain", "named by the flow");
+    return 0;
+}
+
+# A flow of steps with the ids 1, 2, .., of which `edges` (a C string of pairs, `23` for "2 waits for 3") are
+# the dependencies.
+fn _graph(n, edges) {
+    var f = flow_new(str_from("g"), FLOW_DAG);
+    var i = 0;
+    while (i < n) {
+        var s = step_new(str_from("s"));
+        store64(s + SD_ID_HI, 0);
+        store64(s + SD_ID_LO, i + 1);
+        flow_add_step(f, s);
+        i = i + 1;
+    }
+    i = 0;
+    while (load8(edges + i) != 0) {
+        step_depends_on_add(flow_step_at(f, load8(edges + i) - 49), 0, load8(edges + i + 1) - 48);
+        i = i + 2;
+    }
+    return f;
+}
+fn t_flow_graphs() {
+    assert_eq(_verdict(_graph(0, "")), 0, "no step");
+    assert_eq(_verdict(_graph(1, "")), 0, "one step");
+    assert_eq(_verdict(_graph(1, "11")), SZAL_ERR_CYCLE, "a step that waits for itself");
+    assert_eq(_verdict(_graph(4, "213141")), 0, "three that wait for one");
+    assert_eq(_verdict(_graph(4, "2131424342")), 0, "a diamond, one edge of it twice");
+    assert_eq(_verdict(_graph(4, "213223")), SZAL_ERR_CYCLE, "a cycle of two beside a step that is on none");
+    assert_eq(_verdict(_graph(3, "2139")), SZAL_ERR_FLOW_INVALID, "a step that is not there");
+    assert_streq(str_cstr(szal_get_err_msg()), "step 's' depends on non-existent step", "says so");
+    assert_eq(_verdict(_graph(3, "2134")), SZAL_ERR_FLOW_INVALID, "also when its id is the next after the last");
+    assert_eq(_verdict(_graph(3, "2130")), SZAL_ERR_FLOW_INVALID, "and when it is before the first");
+    assert_eq(_verdict(_graph(3, "21121239")), SZAL_ERR_CYCLE, "a cycle is reported before that");
+
+    # Two steps with one id: the later one's dependencies count, as in Rust, where a map holds them.
+    var f = _graph(3, "1221");
+    store64(flow_step_at(f, 2) + SD_ID_LO, 1);
+    assert_eq(_verdict(f), 0, "the later step 1 waits for nothing, so there is no cycle");
+    f = _graph(3, "2132");
+    store64(flow_step_at(f, 2) + SD_ID_LO, 1);
+    assert_eq(_verdict(f), SZAL_ERR_CYCLE, "and here it waits for step 2, which waits for step 1");
+    return 0;
+}
+
+# 10,000 steps that each wait for the 20 before them, and all with ids that differ in the last bits only.
+fn t_flow_dense() {
+    var f = flow_new(str_from("dense"), FLOW_DAG);
+    var i = 0;
+    while (i < 10000) {
+        var s = step_new(str_from("s"));
+        store64(s + SD_ID_HI, 5);
+        store64(s + SD_ID_LO, i);
+        var k = 1;
+        while (k <= 20 && i - k >= 0) { step_depends_on_add(s, 5, i - k); k = k + 1; }
+        flow_add_step(f, s);
+        i = i + 1;
+    }
+    var t0 = clock_now_ns();
+    assert_eq(_verdict(f), 0, "valid");
+    assert(clock_now_ns() - t0 < 3000000000, "in less than 3 seconds");
+    return 0;
+}
+
+# Its working memory goes back, and a refused one is an error.
+fn t_flow_memory() {
+    var f = _graph(4, "213141");
+    var before = alloc_used();
+    var i = 0;
+    while (i < 100) { _verdict(f); i = i + 1; }
+    assert_eq(alloc_used(), before, "100 checks keep nothing");
+    fl_fail_after(0);
+    assert_eq(_verdict(f), SZAL_ERR_OTHER, "no memory");
+    fl_fail_after(0 - 1);
+    assert_streq(str_cstr(szal_get_err_msg()), "out of memory", "says so");
+    # In a call's memory too, where a block of more than 16 KiB is counted by itself: the one for 1,000
+    # steps, and the text that names a step of 20,000 letters.
+    var al = _call_open();
+    f = flow_new(str_from("f"), FLOW_DAG);
+    var name = alloc(20001);
+    memset(name, 97, 20000);
+    store8(name + 20000, 0);
+    i = 0;
+    while (i < 1000) { flow_add_step(f, step_new(str_from(name))); i = i + 1; }
+    assert_eq(is_ok(_flow_validate_a(al, f)), 1, "1,000 steps");
+    assert_eq(load64(al + SZAL_CALL_BIGS), 0, "leave nothing");
+    step_depends_on_add(flow_step_at(f, 999), 1, 1);
+    assert_eq(is_ok(_flow_validate_a(al, f)), 0, "one that waits for no step");
+    assert(str_starts_with(szal_get_err_msg(), str_from("step 'aaaaaaaaaaaaaaaaaaaaaaaaa")), "is named");
+    assert_eq(load64(al + SZAL_CALL_BIGS), 0, "and leaves nothing either");
+    # Where there is no memory for such a text, that is the error.
+    f = flow_new(str_from("f"), FLOW_SEQUENTIAL);
+    flow_add_step(f, step_with_trigger_mode(step_new(str_from(name)), SZAL_TRIGGER_ANY));
+    assert_eq(_verdict(f), SZAL_ERR_FLOW_INVALID, "a step that waits for any of none");
+    _call_refuse(al, SZAL_CALL_NO_MEMORY);
+    var no_t, no_v = _flow_validate_a(al, f);
+    assert_eq(err_code_of(no_t, no_v), SZAL_ERR_OTHER, "in a call that has been refused");
+    assert_streq(str_cstr(szal_get_err_msg()), "out of memory", "is out of memory");
+    _call_close(al);
+    return 0;
+}
+
+# What is built through an Allocator is complete, or 0: here the n-th request is refused, for each n there is,
+# with every one after it (test_allocator) and alone (_one_refused). `make` builds the document of a step or a
+# flow, or the text of a template.
+fn _one_alloc(state, size) {
+    store64(state, load64(state) + 1);
+    if (load64(state) == load64(state + 8)) { return 0; }
+    return alloc(size);
+}
+fn _one_realloc(state, p, old, size) {
+    var q = _one_alloc(state, size);
+    if (q != 0) { memcpy(q, p, old); }
+    return q;
+}
+fn _one_free(state, p) { return 0; }
+fn _one_reset(state) { return 0; }
+fn _one_refused(n) {
+    var state = alloc(16);
+    store64(state, 0);
+    store64(state + 8, n);
+    return allocator_new(&_one_alloc, &_one_realloc, &_one_free, &_one_reset, state);
+}
+var _sweep_reads = 0;
+fn _make_step(al) {
+    var v = bayan_json_v_parse(str_from("{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"name\":\"s\"," +
+        "\"depends_on\":[\"550e8400-e29b-41d4-a716-446655440001\",\"550e8400-e29b-41d4-a716-446655440002\"]," +
+        "\"sub_steps\":[{\"id\":\"550e8400-e29b-41d4-a716-446655440003\"}," +
+        "{\"id\":\"550e8400-e29b-41d4-a716-446655440004\"}]}"));
+    var s = _step_from_v_a(al, v);
+    if (s == 0) { return 0; }
+    # What is written comes from the other allocator for a step that was read in full.
+    if (_sweep_reads == 1) { return _step_to_v_a(default_alloc(), s); }
+    return _step_to_v_a(al, s);
+}
+fn _make_flow(al) {
+    var v = bayan_json_v_parse(str_from("{\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"mode\":\"Dag\"," +
+        "\"timeout_ms\":5,\"steps\":[{\"id\":\"550e8400-e29b-41d4-a716-446655440003\"}," +
+        "{\"id\":\"550e8400-e29b-41d4-a716-446655440004\"}]}"));
+    var f = _flow_from_v_a(al, v);
+    if (f == 0) { return 0; }
+    if (_sweep_reads == 1) { return _flow_to_v_a(default_alloc(), f); }
+    return _flow_to_v_a(al, f);
+}
+fn _make_text(al) {
+    var v = bayan_json_v_parse(str_from("{\"a\":\"A\",\"b\":[1,{\"c\":2}],\"d\":{\"e\":\"E\"}}"));
+    return _cond_render_a(al, str_from("x {{a}} {{b}} {{d.e}} {{d.x}} y"), v, 1000);
+}
+fn _is_half(got, prints, want) {
+    if (got == 0) { return 0; }
+    if (prints == 1) { got = bayan_json_v_build(got); }
+    return 1 - str_eq(got, want);
+}
+fn _sweep_requests(make, prints, msg) {
+    var ta = test_allocator();
+    var want = fncall1(make, ta);
+    if (prints == 1) { want = bayan_json_v_build(want); }
+    var requests = test_allocator_alloc_count(ta);
+    var half = 0;
+    var n = 0;
+    while (n < requests) {
+        reset_via(ta);
+        test_allocator_fail_after(ta, n);
+        var got = fncall1(make, ta);
+        half = half + _is_half(got, prints, want);
+        half = half + _is_half(fncall1(make, _one_refused(n + 1)), prints, want);
+        n = n + 1;
+    }
+    assert(requests > 5, msg);
+    assert_eq(half, 0, msg);
+    return 0;
+}
+fn t_complete_or_none() {
+    _sweep_requests(&_make_step, 1, "a step, from JSON and back");
+    _sweep_requests(&_make_flow, 1, "a flow, likewise");
+    _sweep_requests(&_make_text, 0, "a template");
+    _sweep_reads = 1;
+    _sweep_requests(&_make_step, 1, "a step from JSON");
+    _sweep_requests(&_make_flow, 1, "a flow from JSON");
+    return 0;
+}
+
+# --- conditions ---
+
+# `open` n times, `mid`, `close` n times.
+fn _nested(open, mid, close, n) {
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < n) { str_builder_add_cstr(sb, open); i = i + 1; }
+    str_builder_add_cstr(sb, mid);
+    i = 0;
+    while (i < n) { str_builder_add_cstr(sb, close); i = i + 1; }
+    return str_builder_build(sb);
+}
+# The condition `expr` in a context where x is 1: 1 or 0, or 2 for an error.
+fn _holds(expr) {
+    var t, v = cond_evaluate(expr, bayan_json_v_parse(str_from("{\"x\": 1, \"no\": false}")));
+    if (is_ok(t) == 0) { return 2; }
+    return v;
+}
+fn t_condition_nesting() {
+    var too_deep = "expression is nested deeper than 256 levels";
+    assert_eq(_on_small_stack(&_holds, _nested("(", "x == 1", ")", 256)), 1, "256 parentheses");
+    assert_eq(_on_small_stack(&_holds, _nested("(", "x == 1", ")", 257)), 2, "257 are too many");
+    assert_streq(str_cstr(szal_get_err_msg()), too_deep, "and it says so");
+    assert_eq(_holds(_nested("!", "x", "", 256)), 1, "256 times `!`");
+    assert_eq(_holds(_nested("!", "x", "", 255)), 0, "255 times");
+    assert_eq(_holds(_nested("!", "x", "", 257)), 2, "257 are too many");
+    assert_eq(_on_small_stack(&_holds, _nested("!(", "x", ")", 128)), 1, "128 of both");
+    assert_eq(_holds(_nested("!(", "x", ")", 129)), 2, "129 of both are 258");
+    assert_eq(_on_small_stack(&_holds, _nested("(", "", "", 1000000)), 2, "1,000,000 open ones");
+    assert_streq(str_cstr(szal_get_err_msg()), too_deep, "are the same error");
+    # What is closed again does not count.
+    assert_eq(_holds(_nested("(x) && ", "(x)", "", 300)), 1, "301 parentheses one after the other");
+    assert_eq(_holds(_nested("!no && ", "!no", "", 300)), 1, "nor do 301 times `!`");
+    return 0;
+}
+
+# What a condition is refused for. Rust has these words too, but the token's own form.
+fn _refused_as(expr, want) {
+    assert_eq(_holds(str_from(expr)), 2, expr);
+    return assert_streq(str_cstr(szal_get_err_msg()), want, want);
+}
+fn t_condition_words() {
+    _refused_as("x && || x", "unexpected token: ||");
+    _refused_as("x == )", "unexpected token: )");
+    _refused_as("(x x)", "expected ')'");
+    _refused_as("(x", "expected ')'");
+    _refused_as("(", "unexpected end of expression");
+    _refused_as("!", "unexpected end of expression");
+    _refused_as("(x) x", "unexpected trailing token: path");
+    return 0;
+}
+
+# A path through objects of 1 to 40 members, to each of them, and to one that is not there.
+fn t_condition_members() {
+    var bad = 0;
+    var n = 1;
+    while (n < 41) {
+        var doc = bayan_json_v_obj_new();
+        bayan_json_v_obj_set(doc, str_from("o"), _numbered(n, 0));
+        var i = 0;
+        while (i <= n) {
+            var sb = str_builder_new();
+            str_builder_add_cstr(sb, "o.k");
+            str_builder_add_int(sb, i);
+            var v = cond_resolve_path(str_builder_build(sb), doc);
+            if (i < n) {
+                if (bayan_json_v_int(v) != i) { bad = bad + 1; }
+            } elif (bayan_json_v_is_null(v) == 0) { bad = bad + 1; }
+            i = i + 1;
+        }
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "each of 1 to 40 members is found, and no other");
+    return 0;
+}
+
+# An object of the `n` members k0, k1, .. with the numbers from `first` on.
+fn _numbered(n, first) {
+    var o = bayan_json_v_obj_new();
+    var i = 0;
+    while (i < n) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "k");
+        str_builder_add_int(sb, i);
+        bayan_json_v_obj_set(o, str_builder_build(sb), bayan_json_v_int_new(first + i));
+        i = i + 1;
+    }
+    return o;
+}
+
+# A chain of operands is no nesting: it was one level of recursion each, and 10,000 overflowed 1 MiB.
+fn t_condition_chain() {
+    assert_eq(_on_small_stack(&_holds, _nested("no || ", "x", "", 100000)), 1, "100,000 times ||, the last one true");
+    assert_eq(_holds(_nested("no || ", "no", "", 1000)), 0, "none true");
+    assert_eq(_on_small_stack(&_holds, _nested("x && ", "no", "", 100000)), 0, "100,000 times &&, the last one false");
+    assert_eq(_holds(_nested("x && ", "x", "", 1000)), 1, "all true");
+    assert_eq(_holds(str_from("no && x || x")), 1, "&& binds tighter");
+    assert_eq(_holds(str_from("x || no && no")), 1, "on either side");
+    assert_eq(_holds(str_from("(x || no) && no")), 0, "and parentheses count");
+    assert_eq(_holds(str_from("no || (no || (x && x)) || no")), 1, "a chain in a chain");
+    return 0;
+}
+
+# --- templates ---
+
+fn _rendered(template, json) {
+    return str_cstr(cond_render_template(str_from(template), bayan_json_v_parse(str_from(json))));
+}
+fn t_template() {
+    var j = "{\"a\":{\"b\":\"B\",\"n\":[1,2]},\"s\":\"\",\"z\":null}";
+    assert_streq(_rendered("{{a.b}}{{ a.b }}-{{a.n}}", j), "BB-[1,2]", "values");
+    assert_streq(_rendered("[{{a.x}}{{s}}{{z}}{{a.b.c}}{{}}]", j), "[]", "none");
+    assert_streq(_rendered("{{a.b", j), "{{a.b", "no end");
+    assert_streq(_rendered("{{a.b}} {{ {{a.b", j), "B {{ {{a.b", "no end after one that has one");
+    assert_streq(_rendered("{{{a.b}}}", j), "}", "three braces");
+    assert_streq(_rendered("{ {a.b}} }}", j), "{ {a.b}} }}", "braces that open nothing");
+    assert_streq(_rendered("", j), "", "nothing");
+    return 0;
+}
+
+# A placeholder's name is looked up among 3,000, often enough that the index of all members is built on the
+# way; the answers before and after it are the same.
+fn t_template_index() {
+    var j = str_builder_new();
+    var t = str_builder_new();
+    var want = str_builder_new();
+    str_builder_add_cstr(j, "{\"o\":{");
+    var i = 0;
+    while (i < 3000) {
+        if (i > 0) { str_builder_add_cstr(j, ","); }
+        str_builder_add_cstr(j, "\"k");
+        str_builder_add_int(j, (i * 7) % 3000);
+        str_builder_add_cstr(j, "\":");
+        str_builder_add_int(j, (i * 7) % 3000);
+        str_builder_add_cstr(t, "{{o.k");
+        str_builder_add_int(t, i);
+        str_builder_add_cstr(t, "}}{{o.x");
+        str_builder_add_int(t, i);
+        str_builder_add_cstr(t, "}}{{p.k");
+        str_builder_add_int(t, i % 20);
+        str_builder_add_cstr(t, "}} ");
+        str_builder_add_int(want, i);
+        str_builder_add_cstr(want, "P");
+        str_builder_add_int(want, i % 20);
+        str_builder_add_cstr(want, " ");
+        i = i + 1;
+    }
+    str_builder_add_cstr(j, "},\"p\":{");
+    i = 0;
+    while (i < 20) {
+        if (i > 0) { str_builder_add_cstr(j, ","); }
+        str_builder_add_cstr(j, "\"k");
+        str_builder_add_int(j, i);
+        str_builder_add_cstr(j, "\":\"P");
+        str_builder_add_int(j, i);
+        str_builder_add_cstr(j, "\"");
+        i = i + 1;
+    }
+    str_builder_add_cstr(j, "}}");
+    var got = cond_render_template(str_builder_build(t), bayan_json_v_parse(str_builder_build(j)));
+    assert_eq(str_eq(got, str_builder_build(want)), 1, "9,000 placeholders, 3,000 of them for no member");
+    # Without memory for the index each name is looked up as before.
+    var ta = test_allocator();
+    var ix[40];
+    memset(&ix, 0, 40);
+    store64(&ix + COND_IX_AL, ta);
+    # An object of 16 members or fewer never needs one.
+    var o = bayan_json_v_parse(str_from("{\"a\":1,\"b\":2,\"d\":0,\"e\":0,\"f\":0,\"g\":0,\"h\":0,\"i\":0,\"j\":0," +
+        "\"k\":0,\"l\":0,\"m\":0,\"n\":0,\"o\":0,\"p\":0,\"q\":0,\"r\":0}"));
+    store64(&ix + COND_IX_ROOT, o);
+    store64(&ix + COND_IX_STEPS, COND_IX_PATIENCE);
+    test_allocator_fail_after(ta, 0);
+    assert_eq(bayan_json_v_int(_cond_member(&ix, o, str_from("b"))), 2, "a member");
+    assert_eq(_cond_member(&ix, o, str_from("c")), 0, "and none");
+    assert_eq(load64(&ix + COND_IX_SORTED), 0, "there is no index");
+    test_allocator_fail_after(ta, 0 - 1);
+    assert_eq(bayan_json_v_int(_cond_member(&ix, o, str_from("b"))), 2, "and with one");
+    assert(load64(&ix + COND_IX_SORTED) != 0, "it is there");
+    return 0;
+}
+
+# In the index the members of 40 objects stand side by side, 20 in each, with the same names. The objects are
+# not in the order of their addresses, and one of them is in another.
+fn t_template_objects() {
+    var objects = vec_new();
+    var i = 0;
+    while (i < 40) { vec_push(objects, _numbered(20, i * 100)); i = i + 1; }
+    var doc = bayan_json_v_obj_new();
+    i = 0;
+    while (i < 40) {
+        var sb = str_builder_new();
+        str_builder_add_cstr(sb, "o");
+        str_builder_add_int(sb, i);
+        bayan_json_v_obj_set(doc, str_builder_build(sb), vec_get(objects, (i * 7) % 40));
+        i = i + 1;
+    }
+    bayan_json_v_obj_set(vec_get(objects, 0), str_from("in"), _numbered(20, 5000));
+    var arr = bayan_json_v_arr_new();
+    bayan_json_v_arr_push(arr, _numbered(20, 6000));
+    bayan_json_v_obj_set(doc, str_from("array"), arr);
+    var ix[40];
+    memset(&ix, 0, 40);
+    store64(&ix + COND_IX_AL, default_alloc());
+    store64(&ix + COND_IX_ROOT, doc);
+    store64(&ix + COND_IX_STEPS, COND_IX_PATIENCE);
+    var bad = 0;
+    i = 0;
+    while (i < 800) {
+        var path = str_builder_new();
+        str_builder_add_cstr(path, "o");
+        str_builder_add_int(path, i / 20);
+        str_builder_add_cstr(path, ".k");
+        str_builder_add_int(path, i % 20);
+        var v = _cond_walk(str_builder_build(path), doc, &ix);
+        if (bayan_json_v_int(v) != ((i / 20) * 7) % 40 * 100 + i % 20) { bad = bad + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "800 members, each in its own object");
+    assert_eq(load64(&ix + COND_IX_N), 41 + 800 + 21, "out of one index");
+    assert_eq(bayan_json_v_int(_cond_walk(str_from("o0.in.k3"), doc, &ix)), 5003, "in an object in an object");
+    assert_eq(_cond_walk(str_from("o0.in.k99"), doc, &ix), 0, "and none that is not there");
+    assert_eq(_cond_walk(str_from("array.0.k3"), doc, &ix), 0, "no path leads into an array");
+    return 0;
+}
+
+# A text is given up when it gets longer than it may, before the memory for it is taken.
+fn t_template_max() {
+    var v = bayan_json_v_parse(str_from("{\"a\":\"12345\"}"));
+    var al = _call_open();
+    assert_streq(str_cstr(_cond_render_a(al, str_from("{{a}}-{{a}}"), v, 11)), "12345-12345", "11 bytes");
+    assert_eq(_call_why(al), SZAL_CALL_FINE, "are what it may have");
+    assert_eq(_cond_render_a(al, str_from("{{a}}-{{a}}"), v, 10), 0, "11 of 10");
+    assert_eq(_call_why(al), SZAL_CALL_ANSWER, "are too many");
+    _call_close(al);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_group("the memory of a call");
+    t_memory();
+    t_memory_realloc();
+    t_text_refused();
+    t_memory_refused();
+    t_memory_returns();
+    test_group("the sort");
+    t_sort();
+    t_str_order();
+    test_group("the search");
+    t_find();
+    test_group("the length of a document");
+    t_len();
+    t_text_len();
+    t_len_large();
+    test_group("a flow's cycle check");
+    t_flow_graphs();
+    t_flow_dense();
+    t_flow_memory();
+    test_group("complete, or none");
+    t_complete_or_none();
+    test_group("templates");
+    t_template();
+    t_template_index();
+    t_template_objects();
+    t_template_max();
+    test_group("conditions");
+    t_condition_words();
+    t_condition_members();
+    # From here on a thread has run.
+    test_group("on a stack of 1 MiB");
+    t_flow_chain();
+    t_condition_nesting();
+    t_condition_chain();
+    var rc = assert_summary();
+    return rc;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

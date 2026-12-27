@@ -96,10 +96,15 @@ fn t_utf8_lossy() {
         "EFBFBDEFBFBDEFBFBDEFBFBDEFBFBD41EFBFBDEFBFBD42", "table 3-10: past U+10FFFF");
     assert_streq(_lossy_hex("E180E2F09192F1BF41"), "EFBFBDEFBFBDEFBFBDEFBFBD41", "table 3-11: cut short");
     assert_streq(_lossy_hex("F09F98"), "EFBFBD", "cut short by the end");
+    assert_streq(_lossy_hex("41FF"), "41EFBFBD", "the last byte");
+    assert_streq(_lossy_hex("FF"), "EFBFBD", "the only one");
     assert_streq(_lossy_hex("00C3A9EFBFBDF09F9880"), "00C3A9EFBFBDF09F9880", "NUL, é, U+FFFD and an emoji stay");
     var clean = str_from("nothing to replace");
     assert(_szal_utf8_lossy(clean) == clean, "text without one is the same Str");
     assert_eq(str_len(_szal_utf8_lossy(str_from(""))), 0, "the empty text");
+    var ta = test_allocator();
+    test_allocator_fail_after(ta, 0);
+    assert_eq(_szal_utf8_lossy_a(ta, str_from("\xFF")), 0, "no memory, no text");
     return 0;
 }
 

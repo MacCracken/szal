@@ -19,11 +19,6 @@ enum ConversionTools {
     SZAL_BYTES_PER_TB = 1099511627776;
 }
 
-fn _conv_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
 # --- base convert ---
 
 # Numeric value of a base digit (0-9, a-z, A-Z), or -1 if not a digit.
@@ -48,31 +43,26 @@ fn _parse_radix(d, n, base) {
     return val;
 }
 
-# Format `n` in `base` (lowercase) prefixed by `prefix_cstr` (e.g. "0x", "0b", "0o", or "").
-fn _fmt_radix(n, base, prefix_cstr) {
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, prefix_cstr);
-    if (n == 0) {
-        str_builder_add_byte(sb, 48);
-        return str_builder_build(sb);
-    }
-    var tmp = alloc(70);
-    var ti = 0;
+# Format `n` in `base` (lowercase) prefixed by `prefix` (e.g. "0x", "0b", "0o", or ""): a Str through `al`,
+# or 0 when refused.
+fn _fmt_radix(al, n, base, prefix) {
+    var digits[72];
+    var at = 72;
     var v = n;
     while (v > 0) {
+        at = at - 1;
         var dd = v % base;
-        var ch = 48 + dd;
-        if (dd >= 10) { ch = 97 + dd - 10; }
-        store8(tmp + ti, ch);
-        ti = ti + 1;
+        if (dd < 10) { store8(&digits + at, 48 + dd); } else { store8(&digits + at, 87 + dd); }
         v = v / base;
     }
-    var k = ti - 1;
-    while (k >= 0) {
-        str_builder_add_byte(sb, load8(tmp + k));
-        k = k - 1;
+    if (at == 72) {
+        at = 71;
+        store8(&digits + at, 48);
     }
-    return str_builder_build(sb);
+    var s[16];
+    store64(&s, &digits + at);
+    store64(&s + 8, 72 - at);
+    return _text3_a(al, prefix, &s, "");
 }
 
 # A base is supported iff it is 2, 8, 10, or 16.
@@ -81,114 +71,87 @@ fn _valid_base(b) {
     return 0;
 }
 
-# Strip a leading 0x/0X/0b/0B/0o/0O prefix from a Str (returns the same Str if none).
-fn _strip_base_prefix(s) {
-    if (str_len(s) < 2) { return s; }
+# The length of the prefix 0x/0X/0b/0B/0o/0O that `s` (a Str) begins with, or 0.
+fn _base_prefix_len(s) {
+    if (str_len(s) < 2) { return 0; }
     var d = str_data(s);
-    if ((load8(d) & 0xFF) != 48) { return s; }
-    var c1 = load8(d + 1) & 0xFF;
-    if (c1 == 120 || c1 == 88 || c1 == 98 || c1 == 66 || c1 == 111 || c1 == 79) {
-        return str_substr(s, 2, str_len(s));
-    }
-    return s;
+    if (load8(d) != 48) { return 0; }
+    var c1 = load8(d + 1);
+    if (c1 == 120 || c1 == 88 || c1 == 98 || c1 == 66 || c1 == 111 || c1 == 79) { return 2; }
+    return 0;
 }
 
 # szal_base_convert. Mirrors BaseConvert::call (conversion_tools.rs 33-104).
-fn _base_convert_handler(args, claims) {
-    var o = _conv_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var vv = bayan_json_v_obj_get_by_cstr(o, "value");
-    if (bayan_json_v_is_str(vv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: value"));
-        return str_data(e);
-    }
-    var fv = bayan_json_v_obj_get_by_cstr(o, "from_base");
-    if (_szal_json_is_u64(fv) == 0) {
-        var e2 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: from_base"));
-        return str_data(e2);
-    }
-    var tv = bayan_json_v_obj_get_by_cstr(o, "to_base");
-    if (_szal_json_is_u64(tv) == 0) {
-        var e3 = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: to_base"));
-        return str_data(e3);
-    }
+fn _base_convert_handler(args, claims) { return _ans_call(args, &_base_convert_run); }
+fn _base_convert_run(al, o) {
+    var vv = _sj_get(o, "value");
+    if (bayan_json_v_is_str(vv) == 0) { return _ans_missing(al, "value"); }
+    var fv = _sj_get(o, "from_base");
+    if (_szal_json_is_u64(fv) == 0) { return _ans_missing(al, "from_base"); }
+    var tv = _sj_get(o, "to_base");
+    if (_szal_json_is_u64(tv) == 0) { return _ans_missing(al, "to_base"); }
     var from = _szal_json_int(fv);
     var to = _szal_json_int(tv);
     if (_valid_base(from) == 0 || _valid_base(to) == 0) {
-        var eb = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("supported bases: 2, 8, 10, 16"));
-        return str_data(eb);
+        return _ans_err(al, SZAL_MCP_VALIDATION, "supported bases: 2, 8, 10, 16");
     }
 
     var value = bayan_json_v_str(vv);
-    var clean = _strip_base_prefix(value);
-    var n = _parse_radix(str_data(clean), str_len(clean), from);
+    var skip = _base_prefix_len(value);
+    var n = _parse_radix(str_data(value) + skip, str_len(value) - skip, from);
     if (n < 0) {
-        var ib = str_builder_new();
-        str_builder_add_cstr(ib, "invalid number '");
-        str_builder_add(ib, value);
-        str_builder_add_cstr(ib, "' for base ");
-        str_builder_add_int(ib, from);
-        var ie = szal_result_error_typed(SZAL_MCP_VALIDATION, str_builder_build(ib));
-        return str_data(ie);
+        var after[32];
+        memcpy(&after, "' for base ", 11);
+        store8(&after + 11 + fmt_int_buf(from, &after + 11), 0);
+        return _ans_err3(al, SZAL_MCP_VALIDATION, "invalid number '", value, &after);
     }
 
-    var result = str_from("");
-    if (to == 2) { result = _fmt_radix(n, 2, "0b"); }
-    elif (to == 8) { result = _fmt_radix(n, 8, "0o"); }
-    elif (to == 16) { result = _fmt_radix(n, 16, "0x"); }
-    else { result = _fmt_radix(n, 10, ""); }
+    var prefix = "";
+    if (to == 2) { prefix = "0b"; }
+    elif (to == 8) { prefix = "0o"; }
+    elif (to == 16) { prefix = "0x"; }
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("input"), bayan_json_v_str_new(value));
-    bayan_json_v_obj_set(out, str_from("from_base"), bayan_json_v_int_new(from));
-    bayan_json_v_obj_set(out, str_from("to_base"), bayan_json_v_int_new(to));
-    bayan_json_v_obj_set(out, str_from("result"), bayan_json_v_str_new(result));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "input", _sj_str(al, value));
+    _sj_set(al, out, "from_base", _sj_int(al, from));
+    _sj_set(al, out, "to_base", _sj_int(al, to));
+    _sj_set(al, out, "result", _sj_str(al, _fmt_radix(al, n, to, prefix)));
+    return _ans_json(al, out);
 }
 
 # --- byte format ---
 
 # bytes / divisor as an f64 json_v value.
-fn _ratio_json(bytes, divisor) {
-    return bayan_json_v_float_new(f64_div(f64_from(bytes), f64_from(divisor)));
+fn _ratio_json(al, bytes, divisor) {
+    return bayan_json_v_float_new_a(al, f64_div(f64_from(bytes), f64_from(divisor)));
 }
 
 # szal_byte_format. Mirrors ByteFormat::call (conversion_tools.rs 120-155).
-fn _byte_format_handler(args, claims) {
-    var o = _conv_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var bv = bayan_json_v_obj_get_by_cstr(o, "bytes");
-    if (_szal_json_is_u64(bv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: bytes"));
-        return str_data(e);
-    }
+fn _byte_format_handler(args, claims) { return _ans_call(args, &_byte_format_run); }
+fn _byte_format_run(al, o) {
+    var bv = _sj_get(o, "bytes");
+    if (_szal_json_is_u64(bv) == 0) { return _ans_missing(al, "bytes"); }
     var bytes = _szal_json_int(bv);
 
     var divisor = 1;
-    var unit = "B";
-    if (bytes >= SZAL_BYTES_PER_TB) { divisor = SZAL_BYTES_PER_TB; unit = "TB"; }
-    elif (bytes >= SZAL_BYTES_PER_GB) { divisor = SZAL_BYTES_PER_GB; unit = "GB"; }
-    elif (bytes >= SZAL_BYTES_PER_MB) { divisor = SZAL_BYTES_PER_MB; unit = "MB"; }
-    elif (bytes >= SZAL_BYTES_PER_KB) { divisor = SZAL_BYTES_PER_KB; unit = "KB"; }
+    var unit = " B";
+    if (bytes >= SZAL_BYTES_PER_TB) { divisor = SZAL_BYTES_PER_TB; unit = " TB"; }
+    elif (bytes >= SZAL_BYTES_PER_GB) { divisor = SZAL_BYTES_PER_GB; unit = " GB"; }
+    elif (bytes >= SZAL_BYTES_PER_MB) { divisor = SZAL_BYTES_PER_MB; unit = " MB"; }
+    elif (bytes >= SZAL_BYTES_PER_KB) { divisor = SZAL_BYTES_PER_KB; unit = " KB"; }
 
-    var value = f64_div(f64_from(bytes), f64_from(divisor));
-    var fbuf = alloc(48);
-    var flen = fmt_float_buf(value, fbuf, 2);
-    var fb = str_builder_new();
-    str_builder_add(fb, str_new(fbuf, flen));
-    str_builder_add_byte(fb, 32);
-    str_builder_add_cstr(fb, unit);
-    var formatted = str_builder_build(fb);
+    var digits[48];
+    var value[16];
+    store64(&value, &digits);
+    store64(&value + 8, fmt_float_buf(f64_div(f64_from(bytes), f64_from(divisor)), &digits, 2));
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("bytes"), bayan_json_v_int_new(bytes));
-    bayan_json_v_obj_set(out, str_from("formatted"), bayan_json_v_str_new(formatted));
-    bayan_json_v_obj_set(out, str_from("kb"), _ratio_json(bytes, SZAL_BYTES_PER_KB));
-    bayan_json_v_obj_set(out, str_from("mb"), _ratio_json(bytes, SZAL_BYTES_PER_MB));
-    bayan_json_v_obj_set(out, str_from("gb"), _ratio_json(bytes, SZAL_BYTES_PER_GB));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "bytes", _sj_int(al, bytes));
+    _sj_set(al, out, "formatted", _sj_str(al, _text3_a(al, "", &value, unit)));
+    _sj_set(al, out, "kb", _ratio_json(al, bytes, SZAL_BYTES_PER_KB));
+    _sj_set(al, out, "mb", _ratio_json(al, bytes, SZAL_BYTES_PER_MB));
+    _sj_set(al, out, "gb", _ratio_json(al, bytes, SZAL_BYTES_PER_GB));
+    return _ans_json(al, out);
 }
 
 # --- duration format ---
@@ -201,57 +164,41 @@ fn _duration_total(secs) {
 }
 
 # szal_duration_format. Mirrors DurationFormat::call (conversion_tools.rs 173-216).
-fn _duration_format_handler(args, claims) {
-    var o = _conv_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var sv = bayan_json_v_obj_get_by_cstr(o, "seconds");
-    if (_szal_json_is_int(sv) == 0 && bayan_json_v_is_float(sv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: seconds"));
-        return str_data(e);
-    }
+fn _duration_format_handler(args, claims) { return _ans_call(args, &_duration_format_run); }
+fn _duration_format_run(al, o) {
+    var sv = _sj_get(o, "seconds");
+    if (_szal_json_is_int(sv) == 0 && bayan_json_v_is_float(sv) == 0) { return _ans_missing(al, "seconds"); }
     var secs_f = bayan_json_v_float(sv);
     var total = _duration_total(secs_f);
 
     var days = total / SZAL_SECS_PER_DAY;
-    var hours = (total % SZAL_SECS_PER_DAY) / SZAL_SECS_PER_HOUR;
-    var minutes = (total % SZAL_SECS_PER_HOUR) / SZAL_SECS_PER_MINUTE;
-    var remaining = total % SZAL_SECS_PER_MINUTE;
+    var text[64];
+    var n = _duration_part(&text, 0, days, 100);                                              # d
+    n = _duration_part(&text, n, (total % SZAL_SECS_PER_DAY) / SZAL_SECS_PER_HOUR, 104);      # h
+    n = _duration_part(&text, n, (total % SZAL_SECS_PER_HOUR) / SZAL_SECS_PER_MINUTE, 109);   # m
+    n = _duration_part(&text, n, total % SZAL_SECS_PER_MINUTE, 115);                          # s
+    if (n == 0) { memcpy(&text, "0s", 2); n = 2; }
+    var shown[16];
+    store64(&shown, &text);
+    store64(&shown + 8, n);
 
-    var sb = str_builder_new();
-    var first = 1;
-    if (days > 0) {
-        str_builder_add_int(sb, days);
-        str_builder_add_cstr(sb, "d");
-        first = 0;
-    }
-    if (hours > 0) {
-        if (first == 0) { str_builder_add_byte(sb, 32); }
-        str_builder_add_int(sb, hours);
-        str_builder_add_cstr(sb, "h");
-        first = 0;
-    }
-    if (minutes > 0) {
-        if (first == 0) { str_builder_add_byte(sb, 32); }
-        str_builder_add_int(sb, minutes);
-        str_builder_add_cstr(sb, "m");
-        first = 0;
-    }
-    if (remaining > 0 || first == 1) {
-        if (first == 0) { str_builder_add_byte(sb, 32); }
-        str_builder_add_int(sb, remaining);
-        str_builder_add_cstr(sb, "s");
-        first = 0;
-    }
-    var formatted = str_builder_build(sb);
+    var out = _sj_obj(al);
+    _sj_set(al, out, "seconds", bayan_json_v_float_new_a(al, secs_f));
+    _sj_set(al, out, "formatted", _sj_str(al, &shown));
+    _sj_set(al, out, "days", _sj_int(al, days));
+    _sj_set(al, out, "hours", _sj_int(al, total / SZAL_SECS_PER_HOUR));
+    _sj_set(al, out, "minutes", _sj_int(al, total / SZAL_SECS_PER_MINUTE));
+    return _ans_json(al, out);
+}
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("seconds"), bayan_json_v_float_new(secs_f));
-    bayan_json_v_obj_set(out, str_from("formatted"), bayan_json_v_str_new(formatted));
-    bayan_json_v_obj_set(out, str_from("days"), bayan_json_v_int_new(days));
-    bayan_json_v_obj_set(out, str_from("hours"), bayan_json_v_int_new(total / SZAL_SECS_PER_HOUR));
-    bayan_json_v_obj_set(out, str_from("minutes"), bayan_json_v_int_new(total / SZAL_SECS_PER_MINUTE));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+# Append ` <count><unit>` to the `n` bytes at `p`, without the space when they are none; nothing for a
+# count of 0. Returns the new length.
+fn _duration_part(p, n, count, unit) {
+    if (count <= 0) { return n; }
+    if (n > 0) { store8(p + n, 32); n = n + 1; }
+    n = n + fmt_int_buf(count, p + n);
+    store8(p + n, unit);
+    return n + 1;
 }
 
 # --- schema property builders ---

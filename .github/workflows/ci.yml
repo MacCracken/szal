@@ -34,8 +34,12 @@ jobs:
           for f in \
             tests/szal.tcyr \
             tests/szal_alloc_scope.tcyr \
+            tests/szal_bounds.tcyr \
             tests/szal_consumer_bundle.tcyr \
             tests/szal_json.tcyr \
+            tests/szal_tool_answers.tcyr \
+            tests/szal_tool_limits.tcyr \
+            tests/szal_tool_refused.tcyr \
             tests/agnos/szal_agnos.cyr \
             tests/agnos/szal_agnos_child.cyr \
             dist/szal-mcp.cyr \

@@ -4,6 +4,8 @@
 **Severity:** medium where the caller of the tools is not trusted with the host's network; none otherwise.
 **Seen on:** szal 2.4.0 and 2.3.3 (2026-12-25), cyrius 6.7.24 and 6.7.18, curl 8.24, Linux x86_64. Rust's szal
 lets the same URL through (`is_safe_url` of `rust-old/src/mcp/tools/net_tools.rs`, compiled from a copy).
+**At szal 2.4.1 (2026-12-27):** unchanged. The release limits what a call may take; which addresses a host lets it
+ask is still the maintainer's decision.
 
 ## What happens
 

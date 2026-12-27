@@ -132,16 +132,16 @@ fn t_http_private() {
     var c = _call(&_http_handler, "{\"url\": \"http://172.16.0.1/\"}");
     assert(str_contains(c, str_from("\"isError\":true")), "172.16 blocked");
     # 172.15 is NOT private — passes the SSRF guard (will fail later at curl, but not blocked here).
-    var d = _call(&_http_handler, "{\"url\": \"http://8.8.8.8:1/\"}");
+    var d = _call(&_http_handler, "{\"url\": \"http://8.8.8.8:1/\", \"timeout_secs\": 1}");
     assert_eq(str_contains(d, str_from("private/internal")), 0, "public IP not SSRF-blocked");
     return 0;
 }
 
 # What szal_http makes of the host in `url`.
 fn _kind(url) {
-    var host = _net_host(str_from(url));
+    var host = _net_host(default_alloc(), str_from(url));
     if (host == 0) { return NET_HOST_BAD; }
-    return _net_host_kind(host);
+    return _net_host_kind(default_alloc(), host);
 }
 fn _is_private(url) { return assert_eq(_kind(url), NET_HOST_PRIVATE, url); }
 fn _is_public(url) { return assert_eq(_kind(url), NET_HOST_PUBLIC, url); }
@@ -182,6 +182,7 @@ fn t_http_host_forms() {
     _is_public("http://example.com?u=http://127.0.0.1/");
     _is_public("http://example.com#@127.0.0.1/");
     _is_public("http://notlocalhost/");
+    _is_public("http://abcd20.example.com/");
     _is_public("http://localhost.example.com/");
     _is_public("http://127.0.0.1.example.com/");
     _is_public("http://4291bcaa9cc7:8080/");
@@ -267,6 +268,77 @@ fn t_http_host_ipv6() {
     _is_bad("http://[]/");
     _is_bad("http://[127.0.0.1]/");
     _is_bad("http://[1-1]27.0.0.1/");
+    _is_bad("http://[1111111111111111111111111111111111111111111111111111111111111111111111111111111111]/");
+    return 0;
+}
+
+# The small functions the check is made of, at their edges.
+fn t_net_text() {
+    assert(str_eq_cstr(_net_lower(default_alloc(), str_from("@AMZ[`amz{09")), "@amz[`amz{09"), "A to Z in lower case");
+    var part = str_new("abcd", 2);
+    assert_eq(_net_begins(part, "ab"), 1, "ab begins with ab");
+    assert_eq(_net_begins(part, "abc"), 0, "and not with abc, which is what stands there");
+    assert_eq(_net_begins(part, "b"), 0, "nor with b");
+    part = str_new("abcd" + 1, 1);
+    assert_eq(_net_ends(part, "b"), 1, "b ends with b");
+    assert_eq(_net_ends(part, "ab"), 0, "and not with ab, which is what stands there");
+    # A URL ends where its Str does, whatever stands behind it.
+    _host_of("http://example.com@10.0.0.1/", 18, "example.com");
+    _host_of("http://example.com:80", 18, "example.com");
+    _host_of("http://[::1]:80/", 12, "[::1]");
+    _host_of("http://[::1]x/", 12, "[::1]");
+    _host_of("http://[::1]/", 11, "");
+    _host_of("http://[::1]/", 7, "");
+    _host_of("http://a/", 7, "");
+    assert(str_eq_cstr(_net_host_key(default_alloc(), str_from("A.")), "a"), "the dot that ends a name goes");
+    assert_eq(_net_digits("1209x", 5), 1209, "the number a text begins with");
+    assert_eq(_net_digits("12:9", 4), 12, "up to what is no digit, : is none");
+    assert_eq(_net_digits("12/9", 4), 12, "nor is /");
+    assert_eq(_net_digits("129", 2), 12, "nor what is behind it");
+    assert_eq(_url_plain(96), 0, "` does not stand for itself in a URL");
+    assert_eq(_url_plain(97), 1, "a does");
+    assert(str_eq_cstr(_net_host_key(default_alloc(), str_from(".")), "."), "but not one alone");
+    return 0;
+}
+# The host in the first `n` bytes of `url`, "" for none.
+fn _host_of(url, n, want) {
+    var host = _net_host(default_alloc(), str_new(url, n));
+    var got = "";
+    if (host != 0) { got = str_cstr(host); if (str_len(host) == 0) { got = "an empty one"; } }
+    return assert_streq(got, want, url);
+}
+
+# The address of a dotted quad, the first number in the lowest byte, and -1 for anything else.
+fn t_ipv4() {
+    assert_eq(_net_parse_ipv4(str_from("1.2.3.4")), 0x04030201, "1.2.3.4");
+    assert_eq(_net_parse_ipv4(str_from("0.0.0.0")), 0, "0.0.0.0");
+    assert_eq(_net_parse_ipv4(str_from("255.255.255.255")), 0xFFFFFFFF, "255.255.255.255");
+    assert_eq(_net_parse_ipv4(str_from("190.9.10.99")), 0x630A09BE, "190.9.10.99");
+    var none = vec_new();
+    vec_push(none, "");
+    vec_push(none, "1");
+    vec_push(none, "1.2.3");
+    vec_push(none, "1.2.3.");
+    vec_push(none, ".1.2.3");
+    vec_push(none, "1..2.3");
+    vec_push(none, "1.2.3.4.");
+    vec_push(none, "1.2.3.4.5");
+    vec_push(none, "256.2.3.4");
+    vec_push(none, "1.256.3.4");
+    vec_push(none, "1.2.256.4");
+    vec_push(none, "1.2.3.256");
+    vec_push(none, "1.2.3.4a");
+    vec_push(none, "1.2.3.:");
+    vec_push(none, "1.2.3./");
+    vec_push(none, "1/2.3.4");
+    vec_push(none, "a.b.c.d");
+    vec_push(none, "1.2.3.4 ");
+    vec_push(none, "1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1");
+    var i = 0;
+    while (i < vec_len(none)) {
+        assert_eq(_net_parse_ipv4(str_from(vec_get(none, i))), 0 - 1, vec_get(none, i));
+        i = i + 1;
+    }
     return 0;
 }
 
@@ -314,8 +386,8 @@ fn t_http_refusals() {
     r = _call(&_http_handler, "{\"url\": \"http:///127.0.0.1/\"}");
     assert(str_contains(_result_text(r), str_from("the URL has no valid host")), "no host");
     assert(str_contains(r, str_from("\"error_code\":\"validation\"")), "is a validation error");
-    assert(str_eq_cstr(_net_host_key(str_from("EXAMPLE.com.")), "example.com"), "the name a rate is kept for");
-    assert(str_eq_cstr(_net_host_key(str_from(".")), "."), "a lone dot stays");
+    assert(str_eq_cstr(_net_host_key(default_alloc(), str_from("EXAMPLE.com.")), "example.com"), "the name a rate is kept for");
+    assert(str_eq_cstr(_net_host_key(default_alloc(), str_from(".")), "."), "a lone dot stays");
     return 0;
 }
 
@@ -390,7 +462,7 @@ fn t_http_head_body() {
 }
 
 # What is left of an answer that was cut: without the line of the status, or the part of it that is there.
-fn _status_off(raw, want) { return assert(str_eq_cstr(_net_cut_status(str_from(raw)), want), raw); }
+fn _status_off(raw, want) { return assert(str_eq_cstr(_net_cut_status(default_alloc(), str_from(raw)), want), raw); }
 fn t_http_cut_status() {
     _status_off("a\n200", "a");
     _status_off("a\n20", "a");
@@ -400,6 +472,9 @@ fn t_http_cut_status() {
     _status_off("\n200", "");
     _status_off("a\n2000", "a\n2000");
     _status_off("a\n2x0", "a\n2x0");
+    _status_off("a\n299", "a");
+    _status_off("a\n2:0", "a\n2:0");
+    _status_off("a\n2/0", "a\n2/0");
     _status_off("a200", "a200");
     _status_off("200", "200");
     _status_off("a", "a");
@@ -449,7 +524,40 @@ fn t_dns_option() {
     return 0;
 }
 
+# The rate of a name: 200 lookups at once, and 100 a second. A name that is no name costs nothing else.
+fn t_dns_rate() {
+    var i = 0;
+    var r = 0;
+    var asked = 0;
+    while (i < 2000) {
+        r = _call(&_dns_handler, "{\"hostname\": \"-rate\"}");
+        if (str_eq_cstr(_result_text(r), "DNS lookup failed for -rate") == 0) { i = 2000; } else { asked = asked + 1; }
+        i = i + 1;
+    }
+    assert(asked >= 200, "200 lookups are answered");
+    assert(str_eq_cstr(_result_text(r), "rate limit exceeded for DNS: -rate"), "and then the rate is exceeded");
+    assert(str_contains(r, str_from("\"error_code\":\"timeout\",\"retryable\":true")), "for now");
+    return 0;
+}
+
 # --- szal_port_check ---
+
+# The rate of a host and port: 100 checks at once, and 50 a second. A host that is no address is not asked.
+fn t_port_rate() {
+    var i = 0;
+    var r = 0;
+    var asked = 0;
+    while (i < 2000) {
+        r = _call(&_port_check_handler, "{\"host\": \"rate\", \"port\": 7}");
+        if (str_contains(_result_text(r), str_from("\"open\": false")) == 0) { i = 2000; } else { asked = asked + 1; }
+        i = i + 1;
+    }
+    assert(asked >= 100, "100 checks are answered");
+    assert(str_eq_cstr(_result_text(r), "rate limit exceeded for port check: rate:7"), "and then the rate is exceeded");
+    r = _call(&_port_check_handler, "{\"host\": \"rate\", \"port\": 8}");
+    assert(str_contains(_result_text(r), str_from("\"open\": false")), "of that port alone");
+    return 0;
+}
 
 # A closed port reports open:false. (net_tools.rs 436-443)
 fn t_port_closed() {
@@ -500,6 +608,86 @@ fn t_port_timeout_default() {
     assert(took >= 2900 && took < 20000, "after the default, 3000 ms");
     while (vec_len(held) > 0) { sock_close(vec_pop(held)); }
     sock_close(lfd);
+    return 0;
+}
+
+# A port that somebody listens on is open.
+fn t_port_open() {
+    var lt, lfd = tcp_socket();
+    assert_eq(is_ok(lt), 1, "a socket");
+    var port = 38600;
+    var bt = 1;
+    while (port < 38700 && is_ok(bt) == 0) {
+        port = port + 1;
+        var t, v = sock_bind(lfd, INADDR_LOOPBACK(), port);
+        bt = t;
+    }
+    var nt, nv = sock_listen(lfd, 5);
+    assert_eq(is_ok(nt), 1, "a listener");
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"port\": ");
+    str_builder_add_int(sb, port);
+    str_builder_add_cstr(sb, "}");
+    var args = str_cstr(str_builder_build(sb));
+    assert(str_contains(_result_text(_call(&_port_check_handler, args)), str_from("\"open\": true")), "open");
+    sock_close(lfd);
+    assert(str_contains(_result_text(_call(&_port_check_handler, args)), str_from("\"open\": false")), "and closed again");
+    return 0;
+}
+
+# --- the limits of time, and of what the limiter keeps (2.4.1) ---
+
+fn t_port_limits() {
+    var r = _call(&_port_check_handler, "{\"port\": 1, \"timeout_ms\": 600000}");
+    assert(str_contains(r, str_from("\"isError\":false")), "ten minutes are allowed");
+    r = _call(&_port_check_handler, "{\"port\": 1, \"timeout_ms\": 600001}");
+    assert(str_eq_cstr(_result_text(r), "timeout_ms must be at most 600000"), "and no more");
+    assert(str_contains(r, str_from("\"error_code\":\"validation\"")), "a validation error");
+    return 0;
+}
+
+# What tools/list says of the three limits is what they are.
+fn _limit_said(def, max) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "(default: ");
+    str_builder_add_int(sb, def);
+    str_builder_add_cstr(sb, ", max: ");
+    str_builder_add_int(sb, max);
+    str_builder_add_cstr(sb, ")");
+    return str_builder_build(sb);
+}
+fn t_limits_said() {
+    var ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    var list = str_from(codec_process_message(ask, szal_register_tools(), 0));
+    assert(str_contains(list, _limit_said(DEFAULT_EXEC_TIMEOUT_MS, SZAL_MAX_TIMEOUT_MS)), "szal_exec");
+    assert(str_contains(list, _limit_said(DEFAULT_PORT_CHECK_TIMEOUT_MS, SZAL_MAX_TIMEOUT_MS)), "szal_port_check");
+    assert(str_contains(list, _limit_said(DEFAULT_HTTP_TIMEOUT_SECS, SZAL_MAX_TIMEOUT_SECS)), "szal_http");
+    assert_eq(SZAL_MAX_TIMEOUT_SECS * 1000, SZAL_MAX_TIMEOUT_MS, "one limit for all three");
+    return 0;
+}
+
+# The limiter keeps every key it has seen for good, so a name counts with the 253 bytes at most that a host's
+# name can have: two that differ behind them are one to it, and two that differ before are two.
+fn t_rate_key() {
+    var al = _call_open();
+    var long = alloc(1001);
+    memset(long, 97, 1000);
+    store8(long + 1000, 0);
+    var key = alloc(254);
+    memset(key, 97, 253);
+    store8(key + 253, 0);
+    var used = 0;
+    while (szal_pool_check_http(szal_net_pool(), key) == 1) { used = used + 1; }
+    assert(used >= 50, "a rate used up");
+    assert_eq(_net_rate(al, NP_HTTP, str_from(long)), 0, "is that of a longer text which begins so");
+    assert_eq(_net_rate(al, NP_HTTP, str_new(long, 254)), 0, "of one byte more");
+    store8(long + 300, 98);
+    assert_eq(_net_rate(al, NP_HTTP, str_from(long)), 0, "whatever comes behind");
+    store8(long + 252, 98);
+    assert_eq(_net_rate(al, NP_HTTP, str_from(long)), 1, "and not of one that differs in its 253rd byte");
+    assert_eq(_net_rate(al, NP_DNS, str_from(long)), 1, "each kind has its own");
+    assert_eq(_net_rate(al, NP_PORT, str_from(long)), 1, "rates");
+    _call_close(al);
     return 0;
 }
 
@@ -849,6 +1037,7 @@ fn _stand_in_curl() {
     str_builder_add_cstr(sb, "*/silent) printf 'HTTP/1.1 203 OK\\r\\n\\r\\n\\n203'; exit 1 ;;\n");
     str_builder_add_cstr(sb, "*/edge-*) trap '' PIPE; printf 'HTTP/1.1 206 Partial Content\\r\\n\\r\\n'\n");
     str_builder_add_cstr(sb, "  printf \"%0${u##*-}d\\n206\" 7 2>/dev/null ;;\n");
+    str_builder_add_cstr(sb, "*/broken) printf 'HTTP/1.1 200 OK\\r\\n\\r\\npart\\n200'; echo 'curl: (18) more was to come' >&2; exit 18 ;;\n");
     str_builder_add_cstr(sb, "*/unsent) exit 2 ;;\n*/unsaid) printf '\\n000'; exit 5 ;;\n");
     str_builder_add_cstr(sb, "*) printf '\\n%s\\n\\n200' \"$*\" ;;\nesac\n");
     var sh = str_builder_build(sb);
@@ -856,11 +1045,64 @@ fn _stand_in_curl() {
     return sys_chmod("szal_fbin/curl", 493);
 }
 
+# A getent: the names `many`, `one`, `empty` and `odd` are known to it.
+fn _stand_in_getent() {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "#!/bin/sh\n[ \"$1\" = ahosts ] || exit 9\ncase \"$2\" in\n");
+    str_builder_add_cstr(sb, "many) printf '1.2.3.4   STREAM many\\n1.2.3.4   DGRAM\\n::1\\tSTREAM\\n\\n STREAM\\n5.6.7.8\\n1.2.3.4 RAW\\n' ;;\n");
+    str_builder_add_cstr(sb, "one) printf 9.9.9.9 ;;\nempty) ;;\nodd) echo 1.2.3.4; exit 1 ;;\n*) exit 2 ;;\nesac\n");
+    var sh = str_builder_build(sb);
+    file_write_all("szal_fbin/getent", str_data(sh), str_len(sh));
+    return sys_chmod("szal_fbin/getent", 493);
+}
+
+# 1 when szal_dns_lookup answers `want` for `name`, JSON without its spaces.
+fn _looked_up(name, want) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"hostname\": \"");
+    str_builder_add_cstr(sb, name);
+    str_builder_add_cstr(sb, "\"}");
+    var args = str_cstr(str_builder_build(sb));
+    var text = _result_text(_call(&_dns_handler, args));
+    var v = bayan_json_v_parse(text);
+    if (v != 0) { text = bayan_json_v_build(v); }
+    return str_eq_cstr(text, want);
+}
+# Each address once, in the order it came in.
+fn _dns_child() {
+    if (_looked_up("many", "{\"hostname\":\"many\",\"addresses\":[\"1.2.3.4\",\"::1\",\"5.6.7.8\"]}") == 0) { return 40; }
+    if (_looked_up("one", "{\"hostname\":\"one\",\"addresses\":[\"9.9.9.9\"]}") == 0) { return 41; }
+    if (_looked_up("empty", "DNS lookup failed for empty") == 0) { return 42; }
+    if (_looked_up("odd", "DNS lookup failed for odd") == 0) { return 43; }
+    if (_looked_up("other", "DNS lookup failed for other") == 0) { return 44; }
+    return 0;
+}
+
+# Where the PATH has none of the programs, each tool says so. A part of the PATH that is empty is no directory:
+# `/proc` is no program that `proc` finds.
+fn _none_child() {
+    if (str_eq_cstr(_result_text(_call(&_git_log_handler, "{}")), "git not available") == 0) { return 50; }
+    if (str_eq_cstr(_result_text(_call(&_http_handler, "{\"url\": \"http://example.com/\"}")),
+          "failed to execute curl") == 0) { return 51; }
+    if (_looked_up("one", "DNS lookup failed for one") == 0) { return 52; }
+    var r = _call(&_exec_handler, "{\"command\": \"proc\"}");
+    if (str_contains(_result_text(r), str_from("could not be started")) == 1) { return 53; }
+    if (str_contains(r, str_from("\"isError\":true")) == 0) { return 54; }
+    return 0;
+}
+
 # What szal_http gives curl and makes of its answer. The PATH that finds the stand-in is this program's
 # own, so the program runs itself again with it.
 fn _http_curl_child() {
-    var r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": 18446744073709551615}");
-    if (str_contains(_result_text(r), str_from("--max-time 9223372036854775807 ")) == 0) { return 1; }
+    # Ten minutes is the most; 0, "no limit" to curl, is the same ten minutes.
+    var r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": 600}");
+    if (str_contains(_result_text(r), str_from("--max-time 600 ")) == 0) { return 1; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": 0}");
+    if (str_contains(_result_text(r), str_from("--max-time 600 ")) == 0) { return 29; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": 601}");
+    if (str_eq_cstr(_result_text(r), "timeout_secs must be at most 600") == 0) { return 30; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": 18446744073709551615}");
+    if (str_eq_cstr(_result_text(r), "timeout_secs must be at most 600") == 0) { return 31; }
     r = _call(&_http_handler, "{\"url\": \"http://example.com/\"}");
     if (str_contains(_result_text(r), str_from("--max-time 30 ")) == 0) { return 2; }
     r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": -1}");
@@ -884,6 +1126,9 @@ fn _http_curl_child() {
     r = _call(&_http_handler, "{\"url\": \"http://example.com/refused\"}");
     if (str_eq_cstr(_result_text(r), "curl failed: curl: (7) refused\n") == 0) { return 16; }
     if (str_contains(r, str_from("\"error_code\":\"io_error\"")) == 0) { return 17; }
+    # Also when there is a status: the answer broke off.
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/broken\"}");
+    if (str_eq_cstr(_result_text(r), "curl failed: curl: (18) more was to come\n") == 0) { return 33; }
     if (_http_int(_http_answer("http://example.com/warned"), "status_code") != 204) { return 18; }
     if (_http_int(_http_answer("http://example.com/silent"), "status_code") != 203) { return 19; }
     # `-X HEAD` alone makes curl wait for a body.
@@ -917,6 +1162,9 @@ fn _http_curl_child() {
         if (len <= 65504 && load8(str_data(body) + len - 1) != 55) { return 28; }
         len = len + 1;
     }
+    # https as well as http, and of the headers those that are strings.
+    r = _call(&_http_handler, "{\"url\": \"https://example.com/s\", \"headers\": {\"A\": 1, \"B\": \"b\"}}");
+    if (str_contains(_result_text(r), str_from("-D - -H B: b https://example.com/s")) == 0) { return 32; }
     # The rate is the host's, whatever stands around it in the URL. Ten a second come back, so the
     # allowance is used up again before each try.
     var past = 0;
@@ -941,14 +1189,61 @@ fn t_http_curl() {
     vec_push(env, str_cstr(str_builder_build(sb)));
     vec_push(env, "SZAL_NET_TEST=http-curl");
     assert_eq(exec_env(a, env), 0, "what curl is given, what comes of its answer, and the rate");
+    assert_eq(_stand_in_getent(), 0, "a getent beside it");
+    vec_set(env, 1, "SZAL_NET_TEST=dns");
+    assert_eq(exec_env(a, env), 0, "what comes of getent's answer");
+    vec_set(env, 1, "SZAL_NET_TEST=none");
+    var path = vec_get(env, 0);
+    vec_set(env, 0, "PATH=::/proc/none:");
+    assert_eq(exec_env(a, env), 0, "what the tools say without their programs");
+    vec_set(env, 0, "NOPATH=x");
+    assert_eq(exec_env(a, env), 0, "and where there is no PATH at all");
+    vec_set(env, 0, path);
+    # The same program again, with programs in that directory that never end.
+    vec_set(env, 1, "SZAL_NET_TEST=late");
+    _stand_in_hanging("szal_fbin/curl");
+    _stand_in_hanging("szal_fbin/git");
+    _stand_in_hanging("szal_fbin/which");
+    _stand_in_hanging("szal_fbin/getent");
+    assert_eq(exec_env(a, env), 0, "a program that a tool starts for itself is not waited for without end");
     sys_unlink("szal_fbin/curl");
+    sys_unlink("szal_fbin/git");
+    sys_unlink("szal_fbin/which");
+    sys_unlink("szal_fbin/getent");
     assert_eq(sys_rmdir("szal_fbin"), 0, "and it is gone");
+    return 0;
+}
+fn _stand_in_hanging(path) {
+    file_write_all(path, "#!/bin/sh\necho begun\nwhile :; do :; done\n", 41);
+    return sys_chmod(path, 493);
+}
+# curl, git, which and getent as above: each tool ends them and says so. git, which and getent have two
+# minutes, a fifth of a second here, and curl two seconds more than it was given itself.
+fn _late_child() {
+    _proc_helper_ms = 200;
+    var tail = str_from("\"error_code\":\"timeout\",\"retryable\":true}}");
+    var r = _call(&_which_handler, "{\"command\": \"sh\"}");
+    if (str_eq_cstr(_result_text(r), "which timed out after 200ms") == 0 || str_ends_with(r, tail) == 0) { return 1; }
+    r = _call(&_dns_handler, "{\"hostname\": \"localhost\"}");
+    if (str_eq_cstr(_result_text(r), "getent timed out after 200ms") == 0 || str_ends_with(r, tail) == 0) { return 2; }
+    r = _call(&_git_status_handler, "{}");
+    if (str_eq_cstr(_result_text(r), "git timed out after 200ms") == 0 || str_ends_with(r, tail) == 0) { return 3; }
+    r = _call(&_git_log_handler, "{}");
+    if (str_eq_cstr(_result_text(r), "git timed out after 200ms") == 0) { return 4; }
+    r = _call(&_http_handler, "{\"url\": \"http://example.com/\", \"timeout_secs\": 1}");
+    if (str_eq_cstr(_result_text(r), "curl timed out after 1s") == 0 || str_ends_with(r, tail) == 0) { return 5; }
     return 0;
 }
 
 fn main() {
     alloc_init();
-    if (getenv("SZAL_NET_TEST") != 0) { return _http_curl_child(); }
+    var part = getenv("SZAL_NET_TEST");
+    if (part != 0) {
+        if (streq(part, "late") == 1) { return _late_child(); }
+        if (streq(part, "dns") == 1) { return _dns_child(); }
+        if (streq(part, "none") == 1) { return _none_child(); }
+        return _http_curl_child();
+    }
 
     test_group("szal_http SSRF guard");
     t_http_file_url();
@@ -958,6 +1253,7 @@ fn main() {
     t_http_host_forms();
     t_http_host_two_ats();
     t_http_host_ipv6();
+    t_net_text();
     t_http_host_bad();
     t_http_refusals();
     t_http_missing();
@@ -973,11 +1269,18 @@ fn main() {
     t_dns_localhost();
     t_dns_invalid();
     t_dns_option();
+    t_dns_rate();
 
     test_group("szal_port_check");
     t_port_closed();
     t_port_invalid();
     t_port_timeout_default();
+    t_port_open();
+    t_port_limits();
+    t_port_rate();
+    t_ipv4();
+    t_rate_key();
+    t_limits_said();
 
     test_group("szal_url_encode");
     t_url_encode();

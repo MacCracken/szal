@@ -15,56 +15,37 @@
 # Usage: include AFTER src/mcp.cyr (+ lib/bayan, lib/str, lib/vec).
 
 # szal's version, as szal_server_info reports it. Written by scripts/version-bump.sh — do not edit.
-var SZAL_VERSION = "2.4.0";
+var SZAL_VERSION = "2.4.1";
 
 enum EngineTools {
     DEFAULT_MAX_CONCURRENCY = 16;
 }
 
-fn _eng_parse_args(args) {
-    var s = str_from(args);
-    return bayan_json_v_parse(s);
-}
-
-# {k1:v1, k2:v2} where the values are cstrs wrapped as JSON strings (for the static list tools).
-fn _eng_kv2(k1, v1, k2, v2) {
-    var o = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(o, str_from(k1), bayan_json_v_str_new(str_from(v1)));
-    bayan_json_v_obj_set(o, str_from(k2), bayan_json_v_str_new(str_from(v2)));
-    return o;
-}
-
-# JSON array of `cstr` strings.
-fn _eng_str_arr(items) {
-    var arr = bayan_json_v_arr_new();
-    var n = vec_len(items);
-    var i = 0;
-    while (i < n) {
-        bayan_json_v_arr_push(arr, bayan_json_v_str_new(str_from(vec_get(items, i))));
-        i = i + 1;
-    }
-    return arr;
+# Append {k1:v1, "description":desc} to `arr`, the values being cstrs (for the static list tools).
+fn _eng_entry(al, arr, k1, v1, desc) {
+    var o = _sj_obj(al);
+    _sj_set(al, o, k1, _sj_cstr(al, v1));
+    _sj_set(al, o, "description", _sj_cstr(al, desc));
+    return _sj_push(al, arr, o);
 }
 
 # szal_engine_create: echo a config with default/overridden concurrency + timeout. Mirrors
 # EngineCreate::call (engine_tools.rs 24-41). Default max_concurrency 16, global_timeout_ms None.
-fn _engine_create_handler(args, claims) {
-    var o = _eng_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
+fn _engine_create_handler(args, claims) { return _ans_call(args, &_engine_create_run); }
+fn _engine_create_run(al, o) {
     var mc = DEFAULT_MAX_CONCURRENCY;
-    var mcv = bayan_json_v_obj_get_by_cstr(o, "max_concurrency");
+    var mcv = _sj_get(o, "max_concurrency");
     if (_szal_json_is_u64(mcv) == 1) { mc = _szal_json_int(mcv); }
 
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("max_concurrency"), bayan_json_v_int_new(mc));
-    var gtv = bayan_json_v_obj_get_by_cstr(o, "global_timeout_ms");
+    var out = _sj_obj(al);
+    _sj_set(al, out, "max_concurrency", _sj_int(al, mc));
+    var gtv = _sj_get(o, "global_timeout_ms");
     if (_szal_json_is_u64(gtv) == 1) {
-        bayan_json_v_obj_set(out, str_from("global_timeout_ms"), bayan_json_v_int_new(_szal_json_int(gtv)));
+        _sj_set(al, out, "global_timeout_ms", _sj_int(al, _szal_json_int(gtv)));
     } else {
-        bayan_json_v_obj_set(out, str_from("global_timeout_ms"), bayan_json_v_null());
+        _sj_set(al, out, "global_timeout_ms", _sj_null(al));
     }
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    return _ans_json(al, out);
 }
 
 # Count steps whose "status" string equals `want_c`.
@@ -74,7 +55,7 @@ fn _eng_count_status(steps, want_c) {
     var i = 0;
     while (i < n) {
         var st = bayan_json_v_arr_get(steps, i);
-        var sv = bayan_json_v_obj_get_by_cstr(st, "status");
+        var sv = _sj_get(st, "status");
         if (bayan_json_v_is_str(sv) == 1) {
             if (str_eq_cstr(bayan_json_v_str(sv), want_c) == 1) { count = count + 1; }
         }
@@ -84,116 +65,92 @@ fn _eng_count_status(steps, want_c) {
 }
 
 # szal_result_inspect: summarize a FlowResult JSON. Mirrors ResultInspect::call (engine_tools.rs 56-116).
-fn _result_inspect_handler(args, claims) {
-    var o = _eng_parse_args(args);
-    if (o == 0) { return szal_args_error(args); }
-    var jv = bayan_json_v_obj_get_by_cstr(o, "result_json");
-    if (bayan_json_v_is_str(jv) == 0) {
-        var e = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("missing required field: result_json"));
-        return str_data(e);
-    }
-    var val = bayan_json_v_parse(bayan_json_v_str(jv));
-    if (val == 0) {
-        var ej = szal_result_error_typed(SZAL_MCP_VALIDATION, str_from("invalid JSON"));
-        return str_data(ej);
-    }
+fn _result_inspect_handler(args, claims) { return _ans_call(args, &_result_inspect_run); }
+fn _result_inspect_run(al, o) {
+    var jv = _sj_get(o, "result_json");
+    if (bayan_json_v_is_str(jv) == 0) { return _ans_missing(al, "result_json"); }
+    var val = bayan_json_v_parse_a(al, bayan_json_v_str(jv));
+    if (val == 0) { return _ans_err(al, SZAL_MCP_VALIDATION, "invalid JSON"); }
 
-    var flow_name = str_from("unknown");
-    var fnv = bayan_json_v_obj_get_by_cstr(val, "flow_name");
+    var flow_name = str_from_a(al, "unknown");
+    var fnv = _sj_get(val, "flow_name");
     if (bayan_json_v_is_str(fnv) == 1) { flow_name = bayan_json_v_str(fnv); }
 
     var success = 0;
-    var sv = bayan_json_v_obj_get_by_cstr(val, "success");
+    var sv = _sj_get(val, "success");
     if (bayan_json_v_is_bool(sv) == 1) { success = bayan_json_v_bool(sv); }
     var rolled_back = 0;
-    var rv = bayan_json_v_obj_get_by_cstr(val, "rolled_back");
+    var rv = _sj_get(val, "rolled_back");
     if (bayan_json_v_is_bool(rv) == 1) { rolled_back = bayan_json_v_bool(rv); }
     var total_ms = 0;
-    var tv = bayan_json_v_obj_get_by_cstr(val, "total_duration_ms");
+    var tv = _sj_get(val, "total_duration_ms");
     if (_szal_json_is_u64(tv) == 1) { total_ms = _szal_json_int(tv); }
 
-    var step_count = 0;
-    var completed = 0;
-    var failed = 0;
-    var steps = bayan_json_v_obj_get_by_cstr(val, "steps");
-    if (bayan_json_v_is_arr(steps) == 1) {
-        step_count = bayan_json_v_arr_len(steps);
-        completed = _eng_count_status(steps, "Completed");
-        failed = _eng_count_status(steps, "Failed");
-    }
-
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("flow_name"), bayan_json_v_str_new(flow_name));
-    bayan_json_v_obj_set(out, str_from("success"), bayan_json_v_bool_new(success));
-    bayan_json_v_obj_set(out, str_from("rolled_back"), bayan_json_v_bool_new(rolled_back));
-    bayan_json_v_obj_set(out, str_from("total_duration_ms"), bayan_json_v_int_new(total_ms));
-    bayan_json_v_obj_set(out, str_from("step_count"), bayan_json_v_int_new(step_count));
-    bayan_json_v_obj_set(out, str_from("completed"), bayan_json_v_int_new(completed));
-    bayan_json_v_obj_set(out, str_from("failed"), bayan_json_v_int_new(failed));
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    var steps = _sj_get(val, "steps");
+    var out = _sj_obj(al);
+    _sj_set(al, out, "flow_name", _sj_str(al, flow_name));
+    _sj_set(al, out, "success", _sj_bool(al, success));
+    _sj_set(al, out, "rolled_back", _sj_bool(al, rolled_back));
+    _sj_set(al, out, "total_duration_ms", _sj_int(al, total_ms));
+    _sj_set(al, out, "step_count", _sj_int(al, bayan_json_v_arr_len(steps)));
+    _sj_set(al, out, "completed", _sj_int(al, _eng_count_status(steps, "Completed")));
+    _sj_set(al, out, "failed", _sj_int(al, _eng_count_status(steps, "Failed")));
+    return _ans_json(al, out);
 }
 
 # szal_step_status_list: the six step statuses. Mirrors StepStatusList::call (engine_tools.rs 131-145).
-fn _step_status_list_handler(args, claims) {
-    var arr = bayan_json_v_arr_new();
-    bayan_json_v_arr_push(arr, _eng_kv2("status", "pending", "description", "Step has not started"));
-    bayan_json_v_arr_push(arr, _eng_kv2("status", "running", "description", "Step is currently executing"));
-    bayan_json_v_arr_push(arr, _eng_kv2("status", "completed", "description", "Step finished successfully"));
-    bayan_json_v_arr_push(arr, _eng_kv2("status", "failed", "description", "Step execution failed"));
-    bayan_json_v_arr_push(arr, _eng_kv2("status", "skipped", "description", "Step was skipped"));
-    bayan_json_v_arr_push(arr, _eng_kv2("status", "rolled_back", "description",
-        "Step was rolled back after failure"));
-    var r = szal_result_ok_json(arr);
-    return str_data(r);
+fn _step_status_list_handler(args, claims) { return _ans_plain(&_step_status_list_run); }
+fn _step_status_list_run(al, args) {
+    var arr = _sj_arr(al);
+    _eng_entry(al, arr, "status", "pending", "Step has not started");
+    _eng_entry(al, arr, "status", "running", "Step is currently executing");
+    _eng_entry(al, arr, "status", "completed", "Step finished successfully");
+    _eng_entry(al, arr, "status", "failed", "Step execution failed");
+    _eng_entry(al, arr, "status", "skipped", "Step was skipped");
+    _eng_entry(al, arr, "status", "rolled_back", "Step was rolled back after failure");
+    return _ans_json(al, arr);
 }
 
 # szal_error_list: the six workflow error types. Mirrors ErrorList::call (engine_tools.rs 160-174).
-fn _error_list_handler(args, claims) {
-    var arr = bayan_json_v_arr_new();
-    bayan_json_v_arr_push(arr, _eng_kv2("error", "StepFailed", "description",
-        "A step failed with a specific reason"));
-    bayan_json_v_arr_push(arr, _eng_kv2("error", "StepTimeout", "description",
-        "A step exceeded its timeout"));
-    bayan_json_v_arr_push(arr, _eng_kv2("error", "InvalidFlow", "description",
-        "Flow configuration is invalid"));
-    bayan_json_v_arr_push(arr, _eng_kv2("error", "RetryExhausted", "description",
-        "All retry attempts failed"));
-    bayan_json_v_arr_push(arr, _eng_kv2("error", "RollbackFailed", "description",
-        "Rollback operation failed"));
-    bayan_json_v_arr_push(arr, _eng_kv2("error", "CycleDetected", "description", "DAG contains a cycle"));
-    var r = szal_result_ok_json(arr);
-    return str_data(r);
+fn _error_list_handler(args, claims) { return _ans_plain(&_error_list_run); }
+fn _error_list_run(al, args) {
+    var arr = _sj_arr(al);
+    _eng_entry(al, arr, "error", "StepFailed", "A step failed with a specific reason");
+    _eng_entry(al, arr, "error", "StepTimeout", "A step exceeded its timeout");
+    _eng_entry(al, arr, "error", "InvalidFlow", "Flow configuration is invalid");
+    _eng_entry(al, arr, "error", "RetryExhausted", "All retry attempts failed");
+    _eng_entry(al, arr, "error", "RollbackFailed", "Rollback operation failed");
+    _eng_entry(al, arr, "error", "CycleDetected", "DAG contains a cycle");
+    return _ans_json(al, arr);
 }
 
 # szal_server_info: server identity + capabilities. Mirrors ServerInfo::call (engine_tools.rs 189-205).
-fn _server_info_handler(args, claims) {
-    var modes = vec_new();
-    vec_push(modes, "sequential");
-    vec_push(modes, "parallel");
-    vec_push(modes, "dag");
-    vec_push(modes, "hierarchical");
-    var feats = vec_new();
-    vec_push(feats, "retry");
-    vec_push(feats, "rollback");
-    vec_push(feats, "timeout");
-    vec_push(feats, "dag_cycle_detection");
-    vec_push(feats, "state_machine");
+fn _server_info_handler(args, claims) { return _ans_plain(&_server_info_run); }
+fn _server_info_run(al, args) {
+    var modes = _sj_arr(al);
+    _sj_push(al, modes, _sj_cstr(al, "sequential"));
+    _sj_push(al, modes, _sj_cstr(al, "parallel"));
+    _sj_push(al, modes, _sj_cstr(al, "dag"));
+    _sj_push(al, modes, _sj_cstr(al, "hierarchical"));
+    var feats = _sj_arr(al);
+    _sj_push(al, feats, _sj_cstr(al, "retry"));
+    _sj_push(al, feats, _sj_cstr(al, "rollback"));
+    _sj_push(al, feats, _sj_cstr(al, "timeout"));
+    _sj_push(al, feats, _sj_cstr(al, "dag_cycle_detection"));
+    _sj_push(al, feats, _sj_cstr(al, "state_machine"));
+    var caps = _sj_obj(al);
+    _sj_set(al, caps, "execution_modes", modes);
+    _sj_set(al, caps, "features", feats);
 
-    var caps = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(caps, str_from("execution_modes"), _eng_str_arr(modes));
-    bayan_json_v_obj_set(caps, str_from("features"), _eng_str_arr(feats));
-
-    var out = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(out, str_from("name"), bayan_json_v_str_new(str_from("szal")));
-    bayan_json_v_obj_set(out, str_from("version"), bayan_json_v_str_new(str_from(SZAL_VERSION)));
+    var out = _sj_obj(al);
+    _sj_set(al, out, "name", _sj_cstr(al, "szal"));
+    _sj_set(al, out, "version", _sj_cstr(al, SZAL_VERSION));
     # Rust reports env!("CARGO_PKG_DESCRIPTION"): rust-old/Cargo.toml's description, verbatim.
-    var desc = "Workflow engine — step/flow execution with branching, retry, rollback, and parallel stages";
-    bayan_json_v_obj_set(out, str_from("description"), bayan_json_v_str_new(str_from(desc)));
-    bayan_json_v_obj_set(out, str_from("mcp_backend"), bayan_json_v_str_new(str_from("bote")));
-    bayan_json_v_obj_set(out, str_from("capabilities"), caps);
-    var r = szal_result_ok_json(out);
-    return str_data(r);
+    _sj_set(al, out, "description", _sj_cstr(al,
+        "Workflow engine — step/flow execution with branching, retry, rollback, and parallel stages"));
+    _sj_set(al, out, "mcp_backend", _sj_cstr(al, "bote"));
+    _sj_set(al, out, "capabilities", caps);
+    return _ans_json(al, out);
 }
 
 # --- schema property builders ---

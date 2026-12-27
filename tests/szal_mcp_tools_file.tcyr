@@ -88,6 +88,26 @@ fn t_read_missing_field() {
     return 0;
 }
 
+# A file that opens and then cannot be read or written is an error. /proc has one of each: nothing can be read
+# at the beginning of `mem`, and `oom_score_adj` takes a number only.
+fn t_io_errors() {
+    var home = str_cstr(str_from(_mcp_getcwd()));
+    assert_eq(sys_chdir("/proc/self"), 0, "there");
+    var fd = sys_open("/dev/null", O_RDONLY, 0);
+    sys_close(fd);
+    var r = _call(&_file_read_handler, "{\"path\": \"mem\"}");
+    assert(str_starts_with(_result_text(r), str_from("failed to read /proc/")) == 1, "cannot be read");
+    assert(str_contains(r, str_from("\"error_code\":\"io_error\"")), "an io_error");
+    r = _call(&_file_write_handler, "{\"path\": \"oom_score_adj\", \"content\": \"x\"}");
+    assert(str_starts_with(_result_text(r), str_from("failed to write /proc/")) == 1, "cannot be written");
+    assert(str_contains(r, str_from("\"error_code\":\"io_error\"")), "an io_error too");
+    var again = sys_open("/dev/null", O_RDONLY, 0);
+    sys_close(again);
+    assert_eq(again, fd, "and both files are closed");
+    assert_eq(sys_chdir(home), 0, "back");
+    return 0;
+}
+
 # --- szal_dir_list ---
 
 # Listing a directory with two files returns two entries. (file_tools.rs 429-442)
@@ -105,6 +125,17 @@ fn t_dir_list() {
     syscall(87, "szal_fdir/a.txt");
     syscall(87, "szal_fdir/b.txt");
     syscall(84, "szal_fdir");
+    return 0;
+}
+
+# One `/` stands between a directory and a name in it, also in the root.
+fn t_join() {
+    var al = default_alloc();
+    assert(str_eq_cstr(_fs_join(al, str_from("/a"), "bcd", 2), "/a/bc"), "the first two letters of a name");
+    assert(str_eq_cstr(_fs_join(al, str_from("/"), "b", 1), "/b"), "in the root");
+    var ta = test_allocator();
+    test_allocator_fail_after(ta, 0);
+    assert_eq(_fs_join(ta, str_from("/a"), "b", 1), 0, "no memory, no name");
     return 0;
 }
 
@@ -315,11 +346,13 @@ fn main() {
     t_read_missing_field();
     t_read_utf8();
     t_read_no_limit();
+    t_io_errors();
 
     test_group("szal_dir_list");
     t_dir_list();
     t_dir_list_refused();
     t_dir_list_many();
+    t_join();
 
     test_group("szal_file_stat");
     t_file_stat();

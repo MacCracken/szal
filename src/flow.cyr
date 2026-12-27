@@ -6,8 +6,8 @@
 # as two i64 halves (hi, lo) matching src/uuid.cyr; steps is a vec of StepDef* (src/step.cyr).
 #
 # Usage: include "src/flow.cyr"
-# Requires: lib/str.cyr (Str + builder), lib/vec.cyr, lib/hashmap.cyr, lib/alloc.cyr
-#   (alloc_init before any constructor), lib/result.cyr (Ok/Err), lib/bayan.cyr (json_v +
+# Requires: lib/str.cyr (Str + builder), lib/vec.cyr, lib/alloc.cyr (alloc_init before any constructor),
+#   lib/freelist.cyr, lib/result.cyr (Ok/Err), lib/bayan.cyr (json_v +
 #   flow_to_json/from_json; lib/io must be in scope before lib/bayan), src/error.cyr
 #   (SzalErr + szal_err), src/uuid.cyr (szal_uuid_generate/uuid_to_str/uuid_parse), src/step.cyr
 #   (StepDef accessors + step_to_json/step_from_json).
@@ -137,16 +137,21 @@ fn flow_version(f) { return load64(f + FD_VERSION); }
 # Allocate a fresh FlowDef with the given name (Str) and mode (FlowMode) and flow.rs defaults:
 # a freshly generated v4 UUID id, empty description, empty steps, rollback_on_failure false,
 # timeout_ms None, version 1. Mirrors FlowDef::new (flow.rs 95-107). Returns 0 on OOM.
-fn flow_new(name, mode) {
-    var f = alloc(FLOWDEF_SIZE);
-    if (f == 0) { return 0; }
+fn flow_new(name, mode) { return _flow_new_a(default_alloc(), name, mode); }
+
+# flow_new through the Allocator `al`.
+fn _flow_new_a(al, name, mode) {
+    var f = alloc_via(al, FLOWDEF_SIZE);
+    var steps = vec_new_a(al);
+    var text = str_from_a(al, "");
+    if (f == 0 || steps == 0 || text == 0) { return 0; }
     var hi, lo = szal_uuid_generate();
     store64(f + FD_ID_HI, hi);
     store64(f + FD_ID_LO, lo);
     store64(f + FD_NAME, name);
-    store64(f + FD_DESCRIPTION, str_from(""));
+    store64(f + FD_DESCRIPTION, text);
     store64(f + FD_MODE, mode);
-    store64(f + FD_STEPS, vec_new());
+    store64(f + FD_STEPS, steps);
     store64(f + FD_ROLLBACK, 0);
     store64(f + FD_TIMEOUT_PRESENT, 0);
     store64(f + FD_TIMEOUT_MS, 0);
@@ -193,22 +198,27 @@ fn flow_with_timeout(f, ms) {
 #      non-Dag  -> any step with a non-empty depends_on is invalid.
 #   2. Hierarchical -> _flow_validate_hierarchical (recursive: no depends_on anywhere).
 #   3. any step with trigger_mode Any AND empty depends_on is invalid.
-fn flow_validate(f) {
+# Its working memory goes back before it returns; when there is none to be had: SZAL_ERR_OTHER,
+# "out of memory".
+fn flow_validate(f) { return _flow_validate_a(fl_allocator(), f); }
+
+# flow_validate with its working memory from the Allocator `al`.
+fn _flow_validate_a(al, f) {
     if (f == 0) {
         return szal_err(SZAL_ERR_FLOW_INVALID, str_from("flow is null"));
     }
     var mode = flow_mode(f);
     if (mode == FLOW_DAG) {
-        _flow_check_cycles(f)?;
+        _flow_check_cycles(al, f)?;
     } elif (_flow_any_step_has_deps(f) == 1) {
-        var sb = str_builder_new();
-        str_builder_add_cstr(sb, "steps have dependencies but flow mode is ");
-        str_builder_add_cstr(sb, flow_mode_display(mode));
-        str_builder_add_cstr(sb, " (use dag mode for dependencies)");
-        return szal_err(SZAL_ERR_FLOW_INVALID, str_builder_build(sb));
+        var shown[16];
+        store64(&shown, flow_mode_display(mode));
+        store64(&shown + 8, strlen(flow_mode_display(mode)));
+        return _flow_invalid(al, "steps have dependencies but flow mode is ", &shown,
+          " (use dag mode for dependencies)");
     }
     if (mode == FLOW_HIERARCHICAL) {
-        _flow_validate_hierarchical(flow_steps(f))?;
+        _flow_validate_hierarchical(al, flow_steps(f))?;
     }
     # Reject TriggerMode::Any with no dependencies
     var n = flow_steps_len(f);
@@ -216,15 +226,28 @@ fn flow_validate(f) {
     while (i < n) {
         var step = flow_step_at(f, i);
         if ((step_trigger_mode(step) == SZAL_TRIGGER_ANY) && (step_depends_on_len(step) == 0)) {
-            var sb2 = str_builder_new();
-            str_builder_add_cstr(sb2, "step '");
-            str_builder_add(sb2, step_name(step));
-            str_builder_add_cstr(sb2, "' has trigger_mode Any but no dependencies");
-            return szal_err(SZAL_ERR_FLOW_INVALID, str_builder_build(sb2));
+            return _flow_invalid(al, "step '", step_name(step), "' has trigger_mode Any but no dependencies");
         }
         i = i + 1;
     }
     return Ok(0);
+}
+
+# Err(SZAL_ERR_FLOW_INVALID) with the Str `s` between two C strings as the detail, which is copied: what
+# it was written in goes back to `al`. Internal.
+fn _flow_invalid(al, before, s, after) {
+    var text = _text3_a(al, before, s, after);
+    if (text == 0) { return _flow_no_memory(); }
+    szal_set_err_msg(text);
+    free_via(al, str_data(text));
+    free_via(al, text);
+    return Err(SZAL_ERR_FLOW_INVALID);
+}
+fn _flow_no_memory() {
+    var text[16];
+    store64(&text, "out of memory");
+    store64(&text + 8, 13);
+    return szal_err(SZAL_ERR_OTHER, &text);
 }
 
 # _flow_any_step_has_deps(f) -> 1 if ANY top-level step has a non-empty depends_on, else 0.
@@ -241,113 +264,169 @@ fn _flow_any_step_has_deps(f) {
     return 0;
 }
 
-# _flow_validate_hierarchical(steps) -> Ok(0) or Err. Recursively rejects any step (at any depth
+# _flow_validate_hierarchical(al, steps) -> Ok(0) or Err. Recursively rejects any step (at any depth
 # in the sub_steps tree) that has a non-empty depends_on. Mirrors validate_hierarchical
 # (flow.rs 157-168). steps is a vec of StepDef*. Internal.
-fn _flow_validate_hierarchical(steps) {
+fn _flow_validate_hierarchical(al, steps) {
     var n = vec_len(steps);
     var i = 0;
     while (i < n) {
         var step = vec_get(steps, i);
         if (step_depends_on_len(step) != 0) {
-            var sb = str_builder_new();
-            str_builder_add_cstr(sb, "step '");
-            str_builder_add(sb, step_name(step));
-            str_builder_add_cstr(sb, "' has depends_on in hierarchical mode (use sub_steps for nesting)");
-            return szal_err(SZAL_ERR_FLOW_INVALID, str_builder_build(sb));
+            return _flow_invalid(al, "step '", step_name(step),
+              "' has depends_on in hierarchical mode (use sub_steps for nesting)");
         }
-        _flow_validate_hierarchical(step_sub_steps(step))?;
+        _flow_validate_hierarchical(al, step_sub_steps(step))?;
         i = i + 1;
     }
     return Ok(0);
 }
 
-# _flow_check_cycles(f) -> Ok(0) or Err. Mirrors check_cycles (flow.rs 170-220): a DFS three-
-# color cycle check over the depends_on edges, then a check that every depends_on target
-# references a known step. On a cycle: Err(SZAL_ERR_CYCLE) with the FLOW NAME as the detail
-# (CycleDetected(self.name)). On an unknown dep: Err(SZAL_ERR_FLOW_INVALID) with the per-step msg.
+# _flow_check_cycles(al, f) -> Ok(0) or Err. Mirrors check_cycles (flow.rs 170-220): is there a cycle over
+# the depends_on edges, and then, does every depends_on name a known step. On a cycle: Err(SZAL_ERR_CYCLE)
+# with the FLOW NAME as the detail (CycleDetected(self.name)). On an unknown dep:
+# Err(SZAL_ERR_FLOW_INVALID) with the per-step msg.
 #
-# UUIDs are 128-bit (two i64 halves); we index steps by a 32-char hex UUID-string key in cstr-
-# keyed hashmaps (id_set / visited / in_stack) and resolve a node's neighbor list (depends_on)
-# via the same key. This mirrors Rust's HashSet<Uuid>/HashMap<Uuid, &Vec<Uuid>> with a string
-# key as the i64-collapse-safe identity (a raw hi^lo i64 could collide; the 36-char string is
-# the exact identity uuid_to_str round-trips). Internal.
-fn _flow_check_cycles(f) {
+# Rust walks the graph depth first and recurses into each dependency; through 2.4.0 so did this port, and a
+# chain of 8,179 steps overflowed a stack of 1 MiB. Here steps are peeled off instead (Kahn): one whose
+# dependencies are all peeled goes next, and what is left at the end is on a cycle or depends on one.
+# Whether there is a cycle is the same question, so the answers are Rust's. A dependency on an unknown step
+# is no edge, as in Rust, where such a node has no neighbours. Of two steps with one id the later one's
+# dependencies count, as in Rust's HashMap.
+#
+# A step is found by its id with a search in the sorted ids: no string per id, and no id a caller can choose
+# makes it slow. The time grows with (steps + dependencies) * log(steps). Internal.
+fn _flow_check_cycles(al, f) {
     var n = flow_steps_len(f);
-    # id_set : set of all step-id keys -> the step's own index (value unused, presence is the set).
-    var id_set = map_new();
-    # deps_map : step-id key -> the StepDef* (to read its depends_on neighbor list in dfs).
-    var deps_map = map_new();
+    if (n == 0) { return Ok(0); }
+    var edges = 0;
     var i = 0;
     while (i < n) {
-        var step = flow_step_at(f, i);
-        var key = str_cstr(uuid_to_str(step_id_hi(step), step_id_lo(step)));
-        map_set(id_set, key, 1);
-        map_set(deps_map, key, step);
+        edges = edges + step_depends_on_len(flow_step_at(f, i));
         i = i + 1;
     }
-    var visited = map_new();
-    var in_stack = map_new();
-    var i2 = 0;
-    while (i2 < n) {
-        var step2 = flow_step_at(f, i2);
-        var key2 = str_cstr(uuid_to_str(step_id_hi(step2), step_id_lo(step2)));
-        if (map_has(visited, key2) == 0) {
-            if (_flow_dfs(key2, deps_map, visited, in_stack) == 1) {
-                return szal_err(SZAL_ERR_CYCLE, flow_name(f));
-            }
-        }
-        i2 = i2 + 1;
+    # Four arrays of a word per step and two of a word per edge.
+    var mem = alloc_via(al, (n * 4 + edges * 2) * 8);
+    if (mem == 0) { return _flow_no_memory(); }
+    var verdict = _flow_peel(f, n, mem, mem + n * 32, mem + n * 32 + edges * 8);
+    var bad = 0 - 1;
+    if (verdict == 0) { bad = _flow_unknown_dep(f, n, mem); }
+    free_via(al, mem);
+    if (verdict == 1) { return szal_err(SZAL_ERR_CYCLE, flow_name(f)); }
+    if (bad >= 0) {
+        return _flow_invalid(al, "step '", step_name(flow_step_at(f, bad)), "' depends on non-existent step");
     }
-    # Check for references to non-existent steps (flow.rs 207-217).
-    var i3 = 0;
-    while (i3 < n) {
-        var step3 = flow_step_at(f, i3);
-        var dn = step_depends_on_len(step3);
+    return Ok(0);
+}
+
+# 1 when the `n` steps of `f` have a cycle, else 0; `ids` (4 * n words) then begins with the numbers of the
+# steps in the order of their ids. `edge_to` and `edge_next` have a word per dependency: the dependents of a
+# step are a list through them. Internal.
+fn _flow_peel(f, n, ids, edge_to, edge_next) {
+    var tmp = ids + n * 8;          # room for the sort, then the queue of steps to peel
+    var first = ids + n * 16;       # the head of a step's list of dependents, or -1
+    var waits = ids + n * 24;       # its dependencies that are not peeled yet
+    var i = 0;
+    while (i < n) {
+        store64(ids + i * 8, i);
+        store64(first + i * 8, 0 - 1);
+        store64(waits + i * 8, 0);
+        i = i + 1;
+    }
+    _szal_sort(ids, tmp, n, &_flow_id_order, f);
+    # The sort is stable, so the last of a run of equal ids is the last in the flow, and the one that
+    # _flow_find gives. Nothing waits for an earlier one, so it is on no cycle.
+    var e = 0;
+    i = 0;
+    while (i < n) {
+        var step = flow_step_at(f, i);
+        var dn = step_depends_on_len(step);
         var j = 0;
         while (j < dn) {
-            var dkey = str_cstr(uuid_to_str(step_depends_on_hi(step3, j),
-                step_depends_on_lo(step3, j)));
-            if (map_has(id_set, dkey) == 0) {
-                var sb = str_builder_new();
-                str_builder_add_cstr(sb, "step '");
-                str_builder_add(sb, step_name(step3));
-                str_builder_add_cstr(sb, "' depends on non-existent step");
-                return szal_err(SZAL_ERR_FLOW_INVALID, str_builder_build(sb));
+            var to = _flow_find(f, n, ids, step_depends_on_hi(step, j), step_depends_on_lo(step, j));
+            if (to >= 0) {
+                store64(edge_to + e * 8, i);
+                store64(edge_next + e * 8, load64(first + to * 8));
+                store64(first + to * 8, e);
+                store64(waits + i * 8, load64(waits + i * 8) + 1);
+                e = e + 1;
             }
             j = j + 1;
         }
-        i3 = i3 + 1;
+        i = i + 1;
     }
-    return Ok(0);
+    var queued = 0;
+    i = 0;
+    while (i < n) {
+        if (load64(waits + i * 8) == 0) {
+            store64(tmp + queued * 8, i);
+            queued = queued + 1;
+        }
+        i = i + 1;
+    }
+    var peeled = 0;
+    while (peeled < queued) {
+        e = load64(first + load64(tmp + peeled * 8) * 8);
+        while (e >= 0) {
+            var who = load64(edge_to + e * 8);
+            var left = load64(waits + who * 8) - 1;
+            store64(waits + who * 8, left);
+            if (left == 0) {
+                store64(tmp + queued * 8, who);
+                queued = queued + 1;
+            }
+            e = load64(edge_next + e * 8);
+        }
+        peeled = peeled + 1;
+    }
+    if (peeled < n) { return 1; }
+    return 0;
 }
 
-# _flow_dfs(node_key, deps_map, visited, in_stack) -> 1 if a back-edge (cycle) is found from
-# node_key, else 0. Mirrors the inner dfs (flow.rs 178-199): mark visited + in_stack, recurse
-# into each neighbor (the node's depends_on targets); a neighbor already in_stack is a cycle.
-# node_key is a cstr UUID-string key; deps_map maps it to the StepDef*. Internal.
-fn _flow_dfs(node_key, deps_map, visited, in_stack) {
-    map_set(visited, node_key, 1);
-    map_set(in_stack, node_key, 1);
-    var step = map_get(deps_map, node_key);
-    if (step != 0) {
+# The first step of `f` with a dependency that is no step's id (flow.rs 207-217), or -1. Internal.
+fn _flow_unknown_dep(f, n, ids) {
+    var i = 0;
+    while (i < n) {
+        var step = flow_step_at(f, i);
         var dn = step_depends_on_len(step);
-        var k = 0;
-        while (k < dn) {
-            var nkey = str_cstr(uuid_to_str(step_depends_on_hi(step, k),
-                step_depends_on_lo(step, k)));
-            if (map_has(visited, nkey) == 0) {
-                if (_flow_dfs(nkey, deps_map, visited, in_stack) == 1) {
-                    return 1;
-                }
-            } elif (map_has(in_stack, nkey) == 1) {
-                return 1;
-            }
-            k = k + 1;
+        var j = 0;
+        while (j < dn) {
+            if (_flow_find(f, n, ids, step_depends_on_hi(step, j), step_depends_on_lo(step, j)) < 0) { return i; }
+            j = j + 1;
         }
+        i = i + 1;
     }
-    map_delete(in_stack, node_key);
+    return 0 - 1;
+}
+
+# The order of the steps number `x` and `y` of the flow `f` by their ids. Internal.
+fn _flow_id_order(f, x, y) {
+    var a = flow_step_at(f, x);
+    var b = flow_step_at(f, y);
+    return _flow_order(step_id_hi(a), step_id_lo(a), step_id_hi(b), step_id_lo(b));
+}
+fn _flow_order(ah, al, bh, bl) {
+    if (ah < bh) { return 0 - 1; }
+    if (ah > bh) { return 1; }
+    if (al < bl) { return 0 - 1; }
+    if (al > bl) { return 1; }
     return 0;
+}
+
+# The number of the last step whose id is (hi, lo), or -1; `ids` has the `n` steps in id order. Internal.
+fn _flow_find(f, n, ids, hi, lo) {
+    var from = 0;
+    var to = n;
+    while (from < to) {
+        var mid = (from + to) / 2;
+        var s = flow_step_at(f, load64(ids + mid * 8));
+        if (_flow_order(step_id_hi(s), step_id_lo(s), hi, lo) <= 0) { from = mid + 1; } else { to = mid; }
+    }
+    if (from == 0) { return 0 - 1; }
+    var k = load64(ids + from * 8 - 8);
+    var found = flow_step_at(f, k);
+    if (_flow_order(step_id_hi(found), step_id_lo(found), hi, lo) != 0) { return 0 - 1; }
+    return k;
 }
 
 # --- JSON (de)serialization ---
@@ -358,56 +437,61 @@ fn _flow_dfs(node_key, deps_map, visited, in_stack) {
 # failure, timeout_ms (null when None), version. (version has #[serde(default)] but is still
 # serialized.)
 fn flow_to_json(f) {
-    var o = bayan_json_v_obj_new();
-    bayan_json_v_obj_set(o, str_from("id"),
-      bayan_json_v_str_new(uuid_to_str(flow_id_hi(f), flow_id_lo(f))));
-    bayan_json_v_obj_set(o, str_from("name"), bayan_json_v_str_new(flow_name(f)));
-    bayan_json_v_obj_set(o, str_from("description"),
-      bayan_json_v_str_new(flow_description(f)));
-    bayan_json_v_obj_set(o, str_from("mode"),
-      bayan_json_v_str_new(str_from(flow_mode_serde_name(flow_mode(f)))));
-    var steps = bayan_json_v_arr_new();
+    var v = _flow_to_v_a(default_alloc(), f);
+    if (v == 0) { return 0; }
+    return _szal_json_build(v);
+}
+
+# The document that flow_to_json prints, built through the Allocator `al`; 0 when refused.
+fn _flow_to_v_a(al, f) {
+    var o = _sj_obj(al);
+    var steps = _sj_arr(al);
+    var id = _uuid_to_str_a(al, flow_id_hi(f), flow_id_lo(f));
+    if (o == 0 || steps == 0 || id == 0) { return 0; }
+    var bad = _sj_set(al, o, "id", _sj_str(al, id));
+    bad = bad | _sj_set(al, o, "name", _sj_str(al, flow_name(f)));
+    bad = bad | _sj_set(al, o, "description", _sj_str(al, flow_description(f)));
+    bad = bad | _sj_set(al, o, "mode", _sj_cstr(al, flow_mode_serde_name(flow_mode(f))));
     var n = flow_steps_len(f);
     var i = 0;
     while (i < n) {
-        bayan_json_v_arr_push(steps, bayan_json_v_parse(step_to_json(flow_step_at(f, i))));
+        if (_sj_push(al, steps, _step_to_v_a(al, flow_step_at(f, i))) != 0) { return 0; }
         i = i + 1;
     }
-    bayan_json_v_obj_set(o, str_from("steps"), steps);
-    bayan_json_v_obj_set(o, str_from("rollback_on_failure"),
-      bayan_json_v_bool_new(flow_rollback_on_failure(f)));
+    bad = bad | _sj_set(al, o, "steps", steps);
+    bad = bad | _sj_set(al, o, "rollback_on_failure", _sj_bool(al, flow_rollback_on_failure(f)));
     if (flow_timeout_present(f) == 1) {
-        bayan_json_v_obj_set(o, str_from("timeout_ms"),
-          bayan_json_v_int_new(flow_timeout_ms(f)));
+        bad = bad | _sj_set(al, o, "timeout_ms", _sj_int(al, flow_timeout_ms(f)));
     } else {
-        bayan_json_v_obj_set(o, str_from("timeout_ms"), bayan_json_v_null());
+        bad = bad | _sj_set(al, o, "timeout_ms", _sj_null(al));
     }
-    bayan_json_v_obj_set(o, str_from("version"),
-      bayan_json_v_int_new(flow_version(f)));
-    return _szal_json_build(o);
+    bad = bad | _sj_set(al, o, "version", _sj_int(al, flow_version(f)));
+    if (bad != 0) { return 0; }
+    return o;
 }
 
 # Build a FlowDef from a parsed json_v object with serde-default semantics: a missing version
 # field falls back to 1 (flow.rs #[serde(default = "default_flow_version")]); name/description
 # default to ""; mode defaults to Sequential; steps default to empty; rollback default false;
 # timeout_ms null/missing -> None. id parses from the UUID string (malformed -> a fresh id,
-# matching step_from_json). Internal — flow_from_json wraps the Str entry.
-fn _flow_from_v(o) {
+# matching step_from_json). Through the Allocator `al`; 0 when an allocation is refused. Internal —
+# flow_from_json wraps the Str entry.
+fn _flow_from_v_a(al, o) {
     if (o == 0) { return 0; }
     var name_v = bayan_json_v_obj_get_by_cstr(o, "name");
-    var name = str_from("");
-    if (bayan_json_v_is_str(name_v) == 1) { name = bayan_json_v_str(name_v); }
+    var name = 0;
+    if (bayan_json_v_is_str(name_v) == 1) { name = bayan_json_v_str(name_v); } else { name = str_from_a(al, ""); }
     var mode_v = bayan_json_v_obj_get_by_cstr(o, "mode");
     var mode = FLOW_SEQUENTIAL;
     if (bayan_json_v_is_str(mode_v) == 1) {
         mode = flow_mode_from_name(bayan_json_v_str(mode_v));
     }
-    var f = flow_new(name, mode);
-    if (f == 0) { return 0; }
+    var f = _flow_new_a(al, name, mode);
+    if (f == 0 || name == 0) { return 0; }
     # id (parse the UUID string; malformed -> keep the fresh generated id)
     var id_v = bayan_json_v_obj_get_by_cstr(o, "id");
     if (bayan_json_v_is_str(id_v) == 1) {
-        var hi, lo = uuid_parse(str_cstr(bayan_json_v_str(id_v)));
+        var hi, lo = _uuid_parse_str(bayan_json_v_str(id_v));
         if (uuid_parse_ok(hi, lo) == 1) {
             store64(f + FD_ID_HI, hi);
             store64(f + FD_ID_LO, lo);
@@ -424,8 +508,9 @@ fn _flow_from_v(o) {
         var sn = bayan_json_v_arr_len(steps_v);
         var i = 0;
         while (i < sn) {
-            var sub = _step_from_v(bayan_json_v_arr_get(steps_v, i));
-            if (sub != 0) { flow_add_step(f, sub); }
+            var sub = _step_from_v_a(al, bayan_json_v_arr_get(steps_v, i));
+            if (sub == 0) { return 0; }
+            if (vec_push_a(al, flow_steps(f), sub) != 0) { return 0; }
             i = i + 1;
         }
     }
@@ -454,5 +539,5 @@ fn _flow_from_v(o) {
 fn flow_from_json(json) {
     var o = _szal_json_parse(json);
     if (o == 0) { return 0; }
-    return _flow_from_v(o);
+    return _flow_from_v_a(default_alloc(), o);
 }
